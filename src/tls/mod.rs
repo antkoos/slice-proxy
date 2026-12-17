@@ -202,10 +202,7 @@ async fn drive_handshake(
         }
         match err {
             ffi::SSL_ERROR_WANT_READ => {
-                let n = r
-                    .read(&mut buf)
-                    .await
-                    .context("handshake: read socket")?;
+                let n = r.read(&mut buf).await.context("handshake: read socket")?;
                 if n == 0 {
                     bail!("EOF during TLS handshake");
                 }
@@ -221,11 +218,10 @@ async fn drive_handshake(
 }
 
 fn build_halves(ssl: Ssl, r: OwnedReadHalf, w: OwnedWriteHalf) -> (TlsReader, TlsWriter) {
-    let shared = Arc::new(TlsShared { ssl: Mutex::new(ssl) });
-    (
-        TlsReader::new(r, shared.clone()),
-        TlsWriter::new(w, shared),
-    )
+    let shared = Arc::new(TlsShared {
+        ssl: Mutex::new(ssl),
+    });
+    (TlsReader::new(r, shared.clone()), TlsWriter::new(w, shared))
 }
 
 pub async fn client_handshake(

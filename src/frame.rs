@@ -1,3 +1,4 @@
+use crate::socks::{encode_target, parse_target};
 use crate::tls::{TlsReader, TlsWriter};
 use anyhow::{bail, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -6,9 +7,26 @@ pub const FRAME_REQUEST: u8 = 1;
 pub const FRAME_DATA: u8 = 2;
 pub const FRAME_SPLICE: u8 = 3;
 pub const FRAME_STATUS: u8 = 4;
+/// Client -> server: start a persistent UDP relay for this tunnel.
+pub const FRAME_UDP_ASSOCIATE: u8 = 5;
+/// Both directions: SOCKS5 address + one raw UDP datagram.
+pub const FRAME_UDP_DATA: u8 = 6;
 
-/// Maximum payload carried in a single frame (excluding the 5-byte header).
+/// Maximum payload carried in a single TCP DATA/control frame (excluding the
+/// 5-byte header).
 pub const MAX_FRAME_PAYLOAD: usize = 16384;
+
+/// UDP frames carry a full datagram (up to 65,507 bytes) plus a SOCKS address
+/// header (at most 259 bytes for a domain name).
+pub const MAX_UDP_FRAME_PAYLOAD: usize = 65_800;
+
+pub fn max_frame_payload(typ: u8) -> usize {
+    if typ == FRAME_UDP_DATA {
+        MAX_UDP_FRAME_PAYLOAD
+    } else {
+        MAX_FRAME_PAYLOAD
+    }
+}
 
 /// DATA frames begin with a 4-byte real-length prefix so trailing zero padding
 /// can be stripped on read (OpenSSL does not expose TLS 1.3 record padding).
@@ -31,7 +49,8 @@ pub fn encode_frame(typ: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 pub async fn write_frame(w: &mut TlsWriter, typ: u8, payload: &[u8]) -> Result<()> {
-    if payload.len() > MAX_FRAME_PAYLOAD {
+    let max = max_frame_payload(typ);
+    if payload.len() > max {
         bail!("frame payload too large: {}", payload.len());
     }
     let f = encode_frame(typ, payload);
@@ -73,7 +92,8 @@ pub async fn read_frame(r: &mut TlsReader) -> Result<Option<Frame>> {
     };
     let typ = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > MAX_FRAME_PAYLOAD {
+    let max = max_frame_payload(typ);
+    if len > max {
         bail!("frame payload too large: {len}");
     }
     let raw_payload = match r.read_exact_app(len).await? {
@@ -101,6 +121,20 @@ pub async fn read_frame(r: &mut TlsReader) -> Result<Option<Frame>> {
         raw_payload
     };
     Ok(Some(Frame { typ, payload }))
+}
+
+/// Encode a UDP frame payload: SOCKS5 address followed by the datagram.
+pub fn encode_udp_payload(target: &Target, datagram: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(22 + datagram.len());
+    encode_target(target, &mut out)?;
+    out.extend_from_slice(datagram);
+    Ok(out)
+}
+
+/// Parse a UDP frame payload into its destination/source address and datagram.
+pub fn parse_udp_payload(buf: &[u8]) -> Result<(Target, &[u8])> {
+    let (target, used) = parse_target(buf)?;
+    Ok((target, &buf[used..]))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,5 +274,44 @@ mod tests {
         assert_eq!(data_payload_len(509, true), 1024);
         assert_eq!(data_payload_len(16000, true), 16384);
         assert_eq!(data_payload_len(MAX_DATA_CHUNK, true), 16384);
+    }
+
+    #[test]
+    fn udp_payload_codec_roundtrip() {
+        for target in [
+            Target::Ip(SocketAddr::from_str("127.0.0.1:4433").unwrap()),
+            Target::Ip(SocketAddr::from_str("[2001:db8::1]:4433").unwrap()),
+            Target::Domain("dtls.example".to_string(), 4433),
+        ] {
+            let payload = encode_udp_payload(&target, b"datagram").unwrap();
+            let (parsed, data) = parse_udp_payload(&payload).unwrap();
+            assert_eq!(parsed, target);
+            assert_eq!(data, b"datagram");
+        }
+        let empty = encode_udp_payload(
+            &Target::Ip(SocketAddr::from_str("127.0.0.1:9").unwrap()),
+            &[],
+        )
+        .unwrap();
+        let (_, data) = parse_udp_payload(&empty).unwrap();
+        assert!(data.is_empty());
+        assert!(parse_udp_payload(&[]).is_err());
+        assert!(parse_udp_payload(&[9, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn udp_frame_limit_fits_a_full_datagram() {
+        assert_eq!(max_frame_payload(FRAME_DATA), MAX_FRAME_PAYLOAD);
+        assert_eq!(max_frame_payload(FRAME_UDP_DATA), MAX_UDP_FRAME_PAYLOAD);
+        let domain = "a".repeat(253);
+        let payload =
+            encode_udp_payload(&Target::Domain(domain, 65535), &vec![0u8; 65_507]).unwrap();
+        assert!(payload.len() <= MAX_UDP_FRAME_PAYLOAD);
+        let too_big = encode_udp_payload(
+            &Target::Ip(SocketAddr::from_str("127.0.0.1:1").unwrap()),
+            &vec![0u8; MAX_UDP_FRAME_PAYLOAD],
+        )
+        .unwrap();
+        assert!(too_big.len() > MAX_UDP_FRAME_PAYLOAD);
     }
 }

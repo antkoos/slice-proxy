@@ -110,8 +110,79 @@ pub async fn socks5_reply_addr(stream: &mut TcpStream, code: u8, addr: SocketAdd
     Ok(())
 }
 
+/// Encode a target in SOCKS5 address form (ATYP + address + port).
+pub fn encode_target(target: &Target, out: &mut Vec<u8>) -> Result<()> {
+    match target {
+        Target::Ip(SocketAddr::V4(sa)) => {
+            out.push(1);
+            out.extend_from_slice(&sa.ip().octets());
+            out.extend_from_slice(&sa.port().to_be_bytes());
+        }
+        Target::Ip(SocketAddr::V6(sa)) => {
+            out.push(4);
+            out.extend_from_slice(&sa.ip().octets());
+            out.extend_from_slice(&sa.port().to_be_bytes());
+        }
+        Target::Domain(domain, port) => {
+            let bytes = domain.as_bytes();
+            if bytes.is_empty() || bytes.len() > 255 {
+                bail!("domain length out of range: {}", bytes.len());
+            }
+            out.push(3);
+            out.push(bytes.len() as u8);
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(&port.to_be_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Parse a target in SOCKS5 address form, returning it and the bytes consumed.
+pub fn parse_target(buf: &[u8]) -> Result<(Target, usize)> {
+    let Some(&atyp) = buf.first() else {
+        bail!("short address header");
+    };
+    match atyp {
+        1 => {
+            if buf.len() < 7 {
+                bail!("short IPv4 address header");
+            }
+            let ip = Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
+            let port = u16::from_be_bytes([buf[5], buf[6]]);
+            Ok((Target::Ip(SocketAddr::new(IpAddr::V4(ip), port)), 7))
+        }
+        4 => {
+            if buf.len() < 19 {
+                bail!("short IPv6 address header");
+            }
+            let mut o = [0u8; 16];
+            o.copy_from_slice(&buf[1..17]);
+            let port = u16::from_be_bytes([buf[17], buf[18]]);
+            Ok((
+                Target::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(o)), port)),
+                19,
+            ))
+        }
+        3 => {
+            if buf.len() < 2 {
+                bail!("short domain address header");
+            }
+            let len = buf[1] as usize;
+            if len == 0 || buf.len() < 2 + len + 2 {
+                bail!("bad domain address header");
+            }
+            let domain = std::str::from_utf8(&buf[2..2 + len])
+                .context("domain not utf8")?
+                .to_string();
+            let port = u16::from_be_bytes([buf[2 + len], buf[3 + len]]);
+            Ok((Target::Domain(domain, port), 4 + len))
+        }
+        other => bail!("unsupported address type {other}"),
+    }
+}
+
 /// A SOCKS5 UDP request datagram (RFC 1928 section 7). Fragmented datagrams
-/// (FRAG != 0) are rejected by the parser; DNS never needs them.
+/// (FRAG != 0) are rejected by the parser.
 pub struct UdpDatagram<'a> {
     pub target: Target,
     pub payload: &'a [u8],
@@ -127,77 +198,17 @@ pub fn parse_udp_datagram(buf: &[u8]) -> Result<UdpDatagram<'_>> {
     if buf[2] != 0 {
         bail!("fragmented SOCKS UDP datagrams are not supported");
     }
-    let rest = &buf[4..];
-    match buf[3] {
-        1 => {
-            if rest.len() < 6 {
-                bail!("short SOCKS UDP IPv4 header");
-            }
-            let ip = Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
-            let port = u16::from_be_bytes([rest[4], rest[5]]);
-            Ok(UdpDatagram {
-                target: Target::Ip(SocketAddr::new(IpAddr::V4(ip), port)),
-                payload: &rest[6..],
-            })
-        }
-        4 => {
-            if rest.len() < 18 {
-                bail!("short SOCKS UDP IPv6 header");
-            }
-            let mut o = [0u8; 16];
-            o.copy_from_slice(&rest[..16]);
-            let port = u16::from_be_bytes([rest[16], rest[17]]);
-            Ok(UdpDatagram {
-                target: Target::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(o)), port)),
-                payload: &rest[18..],
-            })
-        }
-        3 => {
-            if rest.is_empty() {
-                bail!("short SOCKS UDP domain header");
-            }
-            let len = rest[0] as usize;
-            if len == 0 || rest.len() < 1 + len + 2 {
-                bail!("bad SOCKS UDP domain header");
-            }
-            let domain = std::str::from_utf8(&rest[1..1 + len])
-                .context("SOCKS UDP domain not utf8")?
-                .to_string();
-            let port = u16::from_be_bytes([rest[1 + len], rest[2 + len]]);
-            Ok(UdpDatagram {
-                target: Target::Domain(domain, port),
-                payload: &rest[3 + len..],
-            })
-        }
-        other => bail!("unsupported SOCKS UDP address type {other}"),
-    }
+    let (target, used) = parse_target(&buf[3..])?;
+    Ok(UdpDatagram {
+        target,
+        payload: &buf[3 + used..],
+    })
 }
 
 pub fn encode_udp_datagram(target: &Target, payload: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(4 + 22 + payload.len());
     out.extend_from_slice(&[0, 0, 0]);
-    match target {
-        Target::Ip(SocketAddr::V4(sa)) => {
-            out.push(1);
-            out.extend_from_slice(&sa.ip().octets());
-            out.extend_from_slice(&sa.port().to_be_bytes());
-        }
-        Target::Ip(SocketAddr::V6(sa)) => {
-            out.push(4);
-            out.extend_from_slice(&sa.ip().octets());
-            out.extend_from_slice(&sa.port().to_be_bytes());
-        }
-        Target::Domain(domain, port) => {
-            let bytes = domain.as_bytes();
-            if bytes.is_empty() || bytes.len() > 255 {
-                bail!("SOCKS UDP domain length out of range: {}", bytes.len());
-            }
-            out.push(3);
-            out.push(bytes.len() as u8);
-            out.extend_from_slice(bytes);
-            out.extend_from_slice(&port.to_be_bytes());
-        }
-    }
+    encode_target(target, &mut out)?;
     out.extend_from_slice(payload);
     Ok(out)
 }

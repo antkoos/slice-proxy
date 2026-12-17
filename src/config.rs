@@ -44,6 +44,10 @@ pub struct Config {
     pub master_secret: String,
     #[serde(default = "default_true")]
     pub padding: bool,
+    /// Enable SOCKS5 UDP relay (all ports except DNS/53, which stays on the
+    /// DNS-over-TCP path). Defaults to true; needs support on both sides.
+    #[serde(default = "default_true")]
+    pub udp: bool,
 
     // Client-mode fields.
     pub server: Option<String>,
@@ -64,6 +68,7 @@ pub struct ClientConfig {
     pub user: String,
     pub master_secret: String,
     pub padding: bool,
+    pub udp: bool,
     pub decoy_sni: String,
 }
 
@@ -74,6 +79,7 @@ pub struct ServerConfig {
     pub master_secret: String,
     pub users: Vec<String>,
     pub padding: bool,
+    pub udp: bool,
 }
 
 pub fn decode_master(hex_str: &str) -> Result<[u8; 32]> {
@@ -122,6 +128,7 @@ impl Config {
             user,
             master_secret: self.master_secret.clone(),
             padding: self.padding,
+            udp: self.udp,
             decoy_sni: self.decoy_sni.clone(),
         })
     }
@@ -142,6 +149,7 @@ impl Config {
             master_secret: self.master_secret.clone(),
             users: self.users.clone(),
             padding: self.padding,
+            udp: self.udp,
         })
     }
 }
@@ -314,6 +322,7 @@ mode = "client"
 listen = "127.0.0.1:1080"
 master_secret = "{MASTER}"
 padding = false
+udp = false
 server = "proxy.example:8443"
 user = "alice"
 decoy_sni = "decoy.example"
@@ -327,10 +336,12 @@ users = ["alice", "bob"]
         assert_eq!(cc.server, "proxy.example:8443");
         assert_eq!(cc.user, "alice");
         assert!(!cc.padding);
+        assert!(!cc.udp);
         assert_eq!(cc.decoy_sni, "decoy.example");
         let sc = cfg.server_config().unwrap();
         assert_eq!(sc.listen, "127.0.0.1:1080");
         assert_eq!(sc.users, vec!["alice".to_string(), "bob".to_string()]);
+        assert!(!sc.udp);
 
         let server_only = format!(
             r#"
@@ -359,6 +370,7 @@ user = "alice"
         let cfg: Config = toml::from_str(&minimal).unwrap();
         let cc = cfg.client_config().unwrap();
         assert!(cc.padding);
+        assert!(cc.udp);
         assert_eq!(cc.decoy_sni, "www.cloudflare.com");
         assert!(resolve_mode(None, &cfg).is_err());
         assert_eq!(

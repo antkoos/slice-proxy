@@ -103,7 +103,9 @@ async fn frames_split_across_tls_records_decode_correctly() {
 
     // And padded DATA frames written through the helper decode back exactly.
     sw.set_padding(true);
-    write_data_frames(&mut sw, b"padded-frame-check").await.unwrap();
+    write_data_frames(&mut sw, b"padded-frame-check")
+        .await
+        .unwrap();
     let got = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut cr))
         .await
         .expect("timeout")
