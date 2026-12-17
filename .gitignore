@@ -1,0 +1,7 @@
+/target/
+/config.toml
+/.config.toml
+*.key
+*.crt
+*.pem
+.DS_Store

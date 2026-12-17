@@ -1,0 +1,11 @@
+# Default build: link the bundled, prebuilt static OpenSSL libraries in
+# vendor/openssl (x86_64 unknown-linux-gnu). This needs only the C linker
+# (provided by gcc in rust:slim/yolks images) — no make, perl, or system
+# OpenSSL installation.
+#
+# Override OPENSSL_DIR/OPENSSL_STATIC in the environment to link a different
+# OpenSSL, e.g.:
+#   OPENSSL_DIR=/usr OPENSSL_STATIC=0 cargo build --no-default-features --features system
+[env]
+OPENSSL_DIR = { value = "vendor/openssl", relative = true }
+OPENSSL_STATIC = "1"
