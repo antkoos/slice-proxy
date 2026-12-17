@@ -54,18 +54,30 @@ With unspecified `--config` slice searches for config files in this order:
 
 With no CLI subcommand, the config's `mode` is used; the CLI overrides it with a warning, and startup fails if neither is set. The loaded path is logged, and a warning is printed if the file is group- or world-readable.
 
-Set `SLICE_TRACE=1` to log splice transitions to stderr.
+Set `SLICE_TRACE=1` to log splice and UDP-association transitions to stderr.
+
+## UDP and DNS
+
+UDP is deliberately narrow: the client accepts SOCKS5 **UDP ASSOCIATE** (as Xray's SOCKS outbound sends it), but only destination port **53** datagrams are handled.
+
+- A DNS datagram received on the association is sent through a normal TCP tunnel connection to the **same resolver IP/host and port 53**, rewritten as DNS-over-TCP (two-byte length prefix).
+- The DNS response is returned to the SOCKS client as a UDP datagram. If the upstream fails or times out, the client returns `SERVFAIL`.
+- Every other UDP destination, including UDP/443 (QUIC), is silently dropped without closing the association, so clients fall back to TCP for QUIC.
+- The local UDP socket is bound to the client's local address on an ephemeral port and is tied to the TCP control connection: closing the control connection closes the UDP association.
+
+This keeps the client↔server leg TCP-only and needs no UDP support on the server. Server-to-resolver DNS-over-TCP is plaintext; use DoT/DoH on the server separately if that hop must be encrypted.
 
 ## How it works
 
-1. The client accepts a SOCKS5 CONNECT (no auth; IPv4, IPv6 or domain).
-2. It performs a TLS 1.3 external-PSK handshake with the server: `TLS_AES_128_GCM_SHA256`, `psk_dhe_ke` (X25519, for forward secrecy), a per-user PSK and opaque ticket-like identity, no certificates.
+1. The client accepts SOCKS5 CONNECT or UDP ASSOCIATE (no auth; IPv4, IPv6 or domain).
+2. For CONNECT, it performs a TLS 1.3 external-PSK handshake with the server: `TLS_AES_128_GCM_SHA256`, `psk_dhe_ke` (X25519, for forward secrecy), a per-user PSK and opaque ticket-like identity, no certificates.
 3. The target request is sent inside the outer TLS as `[u8 type][u32 len][payload]`. Frame types: `REQUEST`, `DATA`, `SPLICE`, `STATUS`.
 4. If the application's first bytes are a TLS handshake record (`0x16 0x03 0x0x`), the connection is marked splice-eligible in `REQUEST`.
 5. **Encapsulated phase:** inner handshake bytes and non-TLS traffic travel as `DATA` frames. Each payload starts with a 4-byte real length and, with `padding = true`, is zero-padded to a size class (512 to 16384 bytes, doubling). Padding is done at the frame layer because OpenSSL does not expose TLS 1.3 record padding.
 6. **Splice:** independently in each direction, when a source read begins with `0x17`, the sender writes and flushes a `SPLICE` frame, then sends that chunk and everything after it raw over TCP. The peer drains buffered plaintext and any raw bytes OpenSSL read ahead, then forwards verbatim.
 7. Non-TLS connections stay encapsulated for their lifetime.
 8. SOCKS5 half-close is supported: `close_notify` when encapsulated, TCP FIN when spliced.
+9. UDP ASSOCIATE handles DNS only as described above; it is not a general UDP relay.
 
 The inner TLS is never terminated by either end of the proxy. After splice, the server only copies ciphertext.
 
@@ -97,13 +109,16 @@ cargo test
 - SOCKS5 echo (250 KB) with half-close
 - Splice in both directions, including coalesced and split records
 - Wrong-PSK rejection
+- SOCKS5 UDP ASSOCIATE DNS-over-TCP round-trip, non-DNS datagram drop, control-connection teardown and `SERVFAIL` on upstream failure
 - A real TLS target through `curl` (skipped if `openssl` or `curl` is missing)
+- A real DNS query through Xray's SOCKS UDP outbound (manual test)
 
 ## Limitations
 
 - No decoy HTTPS fallback: clients with unknown PSK identities are simply closed.
 - No session tickets, 0-RTT or KeyUpdate.
-- One SOCKS connection per outer TLS connection; no multiplexing or UDP.
+- One SOCKS connection per outer TLS connection; no multiplexing.
+- UDP ASSOCIATE supports only DNS to destination port 53, upgraded to TCP/53 through a fresh tunnel connection per query. Other UDP (including 443) is dropped, and there is no raw UDP relay.
 - The splice trigger is a first-byte heuristic, not a TLS record parser. A false positive splices early; bytes are still relayed unchanged.
 - Padding stops once a direction is spliced.
 - Only `TLS_AES_128_GCM_SHA256` with X25519 is supported.

@@ -1,18 +1,35 @@
 use anyhow::{anyhow, bail, Context, Result};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::task::JoinSet;
 
 use crate::config::{
     decode_master, derive_identity, derive_psk, server_psk_resolver, ClientConfig, ServerConfig,
 };
+use crate::dns::{encode_tcp_message, parse_tcp_message, servfail};
 use crate::frame::{
-    read_frame, write_data_frames, write_frame, Request, FRAME_DATA, FRAME_REQUEST, FRAME_SPLICE,
-    FRAME_STATUS,
+    read_frame, write_data_frames, write_frame, Request, Target, FRAME_DATA, FRAME_REQUEST,
+    FRAME_SPLICE, FRAME_STATUS,
 };
-use crate::socks::{socks5_handshake, socks5_reply};
+use crate::socks::{
+    encode_udp_datagram, parse_udp_datagram, socks5_handshake, socks5_reply, socks5_reply_addr,
+    SocksCommand,
+};
 use crate::tls::{client_handshake, server_handshake, TlsReader, TlsWriter};
+
+const DNS_PORT: u16 = 53;
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_UDP_PAYLOAD: usize = 65_507;
+
+#[derive(Clone)]
+struct ClientAuth {
+    identity: Vec<u8>,
+    psk: [u8; 32],
+}
 
 fn trace(msg: &str) {
     if std::env::var_os("SLICE_TRACE").is_some() {
@@ -74,20 +91,77 @@ pub async fn run_client(cfg: ClientConfig) -> Result<()> {
     Ok(())
 }
 
-pub async fn handle_client(mut local: TcpStream, cfg: &ClientConfig) -> Result<()> {
-    let _ = local.set_nodelay(true);
-    let target = socks5_handshake(&mut local).await?;
-    let master = decode_master(&cfg.master_secret)?;
-    let identity = derive_identity(&master, &cfg.user);
-    let psk = derive_psk(&master, &cfg.user);
+pub async fn handle_client(local: TcpStream, cfg: &ClientConfig) -> Result<()> {
+    handle_client_with_dns_port(local, cfg, DNS_PORT).await
+}
 
+/// Test hook: same as `handle_client`, with a configurable DNS destination
+/// port so an unprivileged test can run a fake DNS-over-TCP server on localhost.
+/// Production always uses port 53.
+#[doc(hidden)]
+pub async fn handle_client_with_dns_port(
+    mut local: TcpStream,
+    cfg: &ClientConfig,
+    dns_port: u16,
+) -> Result<()> {
+    let _ = local.set_nodelay(true);
+    let command = socks5_handshake(&mut local).await?;
+    let master = decode_master(&cfg.master_secret)?;
+    let auth = ClientAuth {
+        identity: derive_identity(&master, &cfg.user),
+        psk: derive_psk(&master, &cfg.user),
+    };
+    match command {
+        SocksCommand::Connect(target) => handle_connect(local, cfg, &auth, target).await,
+        SocksCommand::UdpAssociate => handle_udp_associate(local, cfg, &auth, dns_port).await,
+    }
+}
+
+async fn dial_tunnel(cfg: &ClientConfig, auth: &ClientAuth) -> Result<(TlsReader, TlsWriter)> {
     let proxy = TcpStream::connect(&cfg.server)
         .await
         .with_context(|| format!("connect proxy server {}", cfg.server))?;
     let _ = proxy.set_nodelay(true);
     let (pr, pw) = proxy.into_split();
-    let (mut tls_r, mut tls_w) = client_handshake(pr, pw, &identity, &psk, &cfg.decoy_sni).await?;
+    let (tls_r, mut tls_w) =
+        client_handshake(pr, pw, &auth.identity, &auth.psk, &cfg.decoy_sni).await?;
     tls_w.set_padding(cfg.padding);
+    Ok((tls_r, tls_w))
+}
+
+async fn request_tunnel(
+    tls_r: &mut TlsReader,
+    tls_w: &mut TlsWriter,
+    target: &Target,
+    splice_ok: bool,
+) -> Result<()> {
+    let req = Request {
+        target: target.clone(),
+        splice_ok,
+    };
+    write_frame(tls_w, FRAME_REQUEST, &req.encode()).await?;
+    let status = read_frame(tls_r)
+        .await?
+        .ok_or_else(|| anyhow!("proxy closed before status"))?;
+    if status.typ != FRAME_STATUS || status.payload.len() != 1 {
+        bail!("bad status frame");
+    }
+    if status.payload[0] != 0 {
+        bail!(
+            "proxy failed to connect to target (code {})",
+            status.payload[0]
+        );
+    }
+    Ok(())
+}
+
+async fn handle_connect(
+    mut local: TcpStream,
+    cfg: &ClientConfig,
+    auth: &ClientAuth,
+    target: Target,
+) -> Result<()> {
+    let (mut tls_r, mut tls_w) = dial_tunnel(cfg, auth).await?;
 
     socks5_reply(&mut local, 0).await?;
 
@@ -112,20 +186,7 @@ pub async fn handle_client(mut local: TcpStream, cfg: &ClientConfig) -> Result<(
     let splice_ok =
         first.len() >= 3 && first[0] == 0x16 && first[1] == 0x03 && (1..=3).contains(&first[2]);
 
-    let req = Request { target, splice_ok };
-    write_frame(&mut tls_w, FRAME_REQUEST, &req.encode()).await?;
-    let status = read_frame(&mut tls_r)
-        .await?
-        .ok_or_else(|| anyhow!("proxy closed before status"))?;
-    if status.typ != FRAME_STATUS || status.payload.len() != 1 {
-        bail!("bad status frame");
-    }
-    if status.payload[0] != 0 {
-        bail!(
-            "proxy failed to connect to target (code {})",
-            status.payload[0]
-        );
-    }
+    request_tunnel(&mut tls_r, &mut tls_w, &target, splice_ok).await?;
 
     let (lr, lw) = local.into_split();
     tokio::try_join!(
@@ -201,6 +262,177 @@ async fn server_to_client(mut tr: TlsReader, mut lw: OwnedWriteHalf) -> Result<(
     }
     lw.shutdown().await.context("shutdown local write")?;
     Ok(())
+}
+
+async fn handle_udp_associate(
+    mut local: TcpStream,
+    cfg: &ClientConfig,
+    auth: &ClientAuth,
+    dns_port: u16,
+) -> Result<()> {
+    let local_addr = local.local_addr().context("SOCKS local address")?;
+    let peer_ip = local.peer_addr().context("SOCKS peer address")?.ip();
+    let bind_ip = local_addr.ip().to_canonical();
+    let udp = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
+        .await
+        .context("bind SOCKS UDP relay")?;
+    let relay_addr = udp.local_addr().context("SOCKS UDP relay address")?;
+    socks5_reply_addr(&mut local, 0, relay_addr).await?;
+    trace(&format!(
+        "client: UDP ASSOCIATE relay on {relay_addr} (DNS port {dns_port})"
+    ));
+
+    let udp = Arc::new(udp);
+    let cfg = Arc::new(cfg.clone());
+    let auth = Arc::new(auth.clone());
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut ctrl_buf = [0u8; 64];
+    let mut buf = vec![0u8; 65_535];
+
+    loop {
+        tokio::select! {
+            ctrl = local.read(&mut ctrl_buf) => {
+                match ctrl {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        trace(&format!("client: UDP control read error: {e}"));
+                        break;
+                    }
+                }
+            }
+            recv = udp.recv_from(&mut buf) => {
+                let (n, src) = match recv {
+                    Ok(v) => v,
+                    Err(e) => {
+                        trace(&format!("client: UDP relay recv error: {e}"));
+                        break;
+                    }
+                };
+                if !same_ip(src.ip(), peer_ip) {
+                    continue;
+                }
+                let datagram = match parse_udp_datagram(&buf[..n]) {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
+                if target_port(&datagram.target) != dns_port {
+                    // Only DNS is carried over the TCP tunnel. In particular
+                    // UDP/443 (QUIC) is dropped so clients fall back to TCP.
+                    continue;
+                }
+                let target = datagram.target.clone();
+                let query = datagram.payload.to_vec();
+                let udp = udp.clone();
+                let cfg = cfg.clone();
+                let auth = auth.clone();
+                tasks.spawn(async move {
+                    let result = tokio::time::timeout(
+                        DNS_TIMEOUT,
+                        dns_query_via_tunnel(&cfg, &auth, &target, &query),
+                    )
+                    .await;
+                    let response = match result {
+                        Ok(Ok(response)) => response,
+                        Ok(Err(e)) => {
+                            trace(&format!(
+                                "client: DNS over TCP to {} failed: {e:#}",
+                                target.connect_string()
+                            ));
+                            match servfail(&query) {
+                                Some(r) => r,
+                                None => return,
+                            }
+                        }
+                        Err(_) => {
+                            trace(&format!(
+                                "client: DNS over TCP to {} timed out",
+                                target.connect_string()
+                            ));
+                            match servfail(&query) {
+                                Some(r) => r,
+                                None => return,
+                            }
+                        }
+                    };
+                    let mut packet = match encode_udp_datagram(&target, &response) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            trace(&format!(
+                                "client: failed to encode UDP DNS response: {e:#}"
+                            ));
+                            return;
+                        }
+                    };
+                    if packet.len() > MAX_UDP_PAYLOAD {
+                        let Some(sf) = servfail(&query) else {
+                            return;
+                        };
+                        match encode_udp_datagram(&target, &sf) {
+                            Ok(p) => packet = p,
+                            Err(_) => return,
+                        }
+                    }
+                    if let Err(e) = udp.send_to(&packet, src).await {
+                        trace(&format!(
+                            "client: failed to send UDP DNS response to {src}: {e}"
+                        ));
+                    }
+                });
+            }
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(e)) = joined {
+                    trace(&format!("client: UDP query task failed: {e}"));
+                }
+            }
+        }
+    }
+
+    tasks.abort_all();
+    trace("client: UDP ASSOCIATE closed");
+    Ok(())
+}
+
+async fn dns_query_via_tunnel(
+    cfg: &ClientConfig,
+    auth: &ClientAuth,
+    target: &Target,
+    query: &[u8],
+) -> Result<Vec<u8>> {
+    let (mut tls_r, mut tls_w) = dial_tunnel(cfg, auth).await?;
+    request_tunnel(&mut tls_r, &mut tls_w, target, false).await?;
+
+    let framed = encode_tcp_message(query)?;
+    write_data_frames(&mut tls_w, &framed).await?;
+    // Half-close after the single query. The server forwards the FIN to the
+    // resolver; the resolver answers and closes, and we read the response
+    // until the tunnel's close_notify.
+    tls_w.write_close_notify().await?;
+    tls_w.shutdown().await?;
+
+    let mut stream = Vec::new();
+    loop {
+        match read_frame(&mut tls_r).await? {
+            None => break,
+            Some(f) => match f.typ {
+                FRAME_DATA => stream.extend_from_slice(&f.payload),
+                FRAME_SPLICE => bail!("unexpected SPLICE frame during DNS-over-TCP query"),
+                other => bail!("unexpected frame type {other} during DNS-over-TCP query"),
+            },
+        }
+    }
+    parse_tcp_message(&stream)
+}
+
+fn target_port(target: &Target) -> u16 {
+    match target {
+        Target::Ip(sa) => sa.port(),
+        Target::Domain(_, port) => *port,
+    }
+}
+
+fn same_ip(a: IpAddr, b: IpAddr) -> bool {
+    a.to_canonical() == b.to_canonical()
 }
 
 pub async fn handle_server(stream: TcpStream, cfg: &ServerConfig) -> Result<()> {

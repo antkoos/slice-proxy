@@ -1,11 +1,14 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use slice_proxy::config::{ClientConfig, ServerConfig};
-use slice_proxy::relay::{handle_client, handle_server};
+use slice_proxy::frame::Target;
+use slice_proxy::relay::{handle_client, handle_client_with_dns_port, handle_server};
+use slice_proxy::socks::{encode_udp_datagram, parse_udp_datagram};
 
 const MASTER_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
@@ -61,6 +64,33 @@ async fn spawn_slice_client(
             let cfg = cfg.clone();
             tokio::spawn(async move {
                 let _ = handle_client(stream, &cfg).await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn spawn_slice_client_with_dns_port(
+    proxy: &str,
+    user: &str,
+    master_hex: &str,
+    dns_port: u16,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let cfg = ClientConfig {
+        listen: addr.clone(),
+        server: proxy.to_string(),
+        user: user.to_string(),
+        master_secret: master_hex.to_string(),
+        padding: true,
+        decoy_sni: "www.example.com".to_string(),
+    };
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cfg = cfg.clone();
+            tokio::spawn(async move {
+                let _ = handle_client_with_dns_port(stream, &cfg, dns_port).await;
             });
         }
     });
@@ -225,6 +255,215 @@ async fn wrong_psk_is_rejected() {
     .await
     .expect("timeout");
     assert!(res.is_err(), "wrong PSK must not produce a working tunnel");
+}
+
+fn dns_query(id: u16, name: &str) -> Vec<u8> {
+    let mut q = Vec::new();
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00]); // RD
+    q.extend_from_slice(&[0x00, 0x01]); // QDCOUNT
+    q.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in name.split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // A IN
+    q
+}
+
+fn dns_response(query: &[u8]) -> Vec<u8> {
+    let mut r = query.to_vec();
+    r[2] = 0x81; // QR + RD
+    r[3] = 0x80; // RA, NOERROR
+    r[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+    r.extend_from_slice(&[
+        0xc0, 0x0c, // pointer to question name
+        0x00, 0x01, // A
+        0x00, 0x01, // IN
+        0x00, 0x00, 0x00, 0x3c, // TTL 60
+        0x00, 0x04, // RDLENGTH
+        93, 184, 216, 34,
+    ]);
+    r
+}
+
+async fn spawn_fake_dns_tcp_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut len = [0u8; 2];
+                if s.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+                if s.read_exact(&mut q).await.is_err() {
+                    return;
+                }
+                let r = dns_response(&q);
+                let _ = s.write_all(&(r.len() as u16).to_be_bytes()).await;
+                let _ = s.write_all(&r).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn socks_udp_associate(proxy: &str) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let mut s = TcpStream::connect(proxy).await?;
+    s.write_all(&[5, 1, 0]).await?;
+    let mut method = [0u8; 2];
+    s.read_exact(&mut method).await?;
+    if method != [5, 0] {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "bad SOCKS method reply",
+        ));
+    }
+    // UDP ASSOCIATE with 0.0.0.0:0, exactly what Xray sends.
+    s.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).await?;
+    if hdr[0] != 5 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "bad SOCKS version",
+        ));
+    }
+    if hdr[1] != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("SOCKS UDP ASSOCIATE failed with code {}", hdr[1]),
+        ));
+    }
+    let addr = match hdr[3] {
+        1 => {
+            let mut b = [0u8; 6];
+            s.read_exact(&mut b).await?;
+            SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])),
+                u16::from_be_bytes([b[4], b[5]]),
+            )
+        }
+        4 => {
+            let mut b = [0u8; 18];
+            s.read_exact(&mut b).await?;
+            let mut o = [0u8; 16];
+            o.copy_from_slice(&b[..16]);
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(o)),
+                u16::from_be_bytes([b[16], b[17]]),
+            )
+        }
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("bad BND address type {other}"),
+            ));
+        }
+    };
+    Ok((s, addr))
+}
+
+#[tokio::test]
+async fn udp_associate_dns_over_tcp_roundtrip_and_control_close() {
+    let (dns_addr, dns_task) = spawn_fake_dns_tcp_server().await;
+    let (proxy, _sh) = spawn_slice_server(MASTER_HEX, &["alice"]).await;
+    let (socks, _ch) =
+        spawn_slice_client_with_dns_port(&proxy, "alice", MASTER_HEX, dns_addr.port()).await;
+
+    let (control, relay_addr) = socks_udp_associate(&socks).await.unwrap();
+    assert_eq!(relay_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_ne!(relay_addr.port(), 0);
+
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::Ip(dns_addr);
+    let q1 = dns_query(0x1234, "example.com");
+    let pkt1 = encode_udp_datagram(&target, &q1).unwrap();
+    udp.send_to(&pkt1, relay_addr).await.unwrap();
+
+    let mut buf = [0u8; 4096];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+        .await
+        .expect("DNS response timed out")
+        .unwrap();
+    assert_eq!(from, relay_addr);
+    let reply = parse_udp_datagram(&buf[..n]).unwrap();
+    assert_eq!(reply.target, target);
+    assert_eq!(reply.payload, dns_response(&q1));
+
+    // Non-DNS UDP must be dropped without closing the association.
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other_addr = other.local_addr().unwrap();
+    assert_ne!(other_addr.port(), dns_addr.port());
+    let blocked = encode_udp_datagram(&Target::Ip(other_addr), b"not dns").unwrap();
+    udp.send_to(&blocked, relay_addr).await.unwrap();
+    let none = tokio::time::timeout(Duration::from_millis(250), other.recv_from(&mut buf)).await;
+    assert!(none.is_err(), "non-DNS datagram must not be relayed");
+    let none = tokio::time::timeout(Duration::from_millis(250), udp.recv_from(&mut buf)).await;
+    assert!(none.is_err(), "non-DNS datagram must not get a response");
+
+    // The same association still works for DNS.
+    let q2 = dns_query(0x5678, "example.org");
+    let pkt2 = encode_udp_datagram(&target, &q2).unwrap();
+    udp.send_to(&pkt2, relay_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+        .await
+        .expect("second DNS response timed out")
+        .unwrap();
+    let reply = parse_udp_datagram(&buf[..n]).unwrap();
+    assert_eq!(reply.payload, dns_response(&q2));
+
+    // Closing the TCP control connection must close the UDP relay.
+    drop(control);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    udp.send_to(&pkt2, relay_addr).await.unwrap();
+    let none = tokio::time::timeout(Duration::from_millis(400), udp.recv_from(&mut buf)).await;
+    assert!(
+        none.is_err(),
+        "UDP relay must close with the control TCP connection"
+    );
+    dns_task.abort();
+}
+
+#[tokio::test]
+async fn udp_associate_returns_servfail_when_upstream_fails() {
+    // A TCP "DNS server" that accepts and immediately closes.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fail_addr = listener.local_addr().unwrap();
+    let fail_task = tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            drop(s);
+        }
+    });
+
+    let (proxy, _sh) = spawn_slice_server(MASTER_HEX, &["alice"]).await;
+    let (socks, _ch) =
+        spawn_slice_client_with_dns_port(&proxy, "alice", MASTER_HEX, fail_addr.port()).await;
+    let (control, relay_addr) = socks_udp_associate(&socks).await.unwrap();
+
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::Ip(fail_addr);
+    let query = dns_query(0x9abc, "failure.test");
+    let pkt = encode_udp_datagram(&target, &query).unwrap();
+    udp.send_to(&pkt, relay_addr).await.unwrap();
+
+    let mut buf = [0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(6), udp.recv_from(&mut buf))
+        .await
+        .expect("SERVFAIL response timed out")
+        .unwrap();
+    let reply = parse_udp_datagram(&buf[..n]).unwrap();
+    assert_eq!(reply.target, target);
+    assert_eq!(reply.payload, slice_proxy::dns::servfail(&query).unwrap());
+    assert_eq!(reply.payload[3] & 0x0f, 0x02);
+    assert_eq!(reply.payload[2] & 0x80, 0x80);
+
+    drop(control);
+    fail_task.abort();
 }
 
 fn free_port() -> u16 {
