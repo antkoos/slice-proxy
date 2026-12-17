@@ -46,7 +46,19 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 
 ## Configuration
 
-With unspecified `--config` slice searches for config files in this order:
+| Key | Modes | Default | Description |
+| --- | --- | --- | --- |
+| `mode` | both | — | `"client"` or `"server"`; required unless given on the CLI |
+| `listen` | both | — | TLS-PSK listener (server) or SOCKS5 listener (client) |
+| `master_secret` | both | — | 32-byte hex secret, same on both sides |
+| `padding` | both | `true` | Pad encapsulated `DATA` frames to size classes |
+| `udp` | both | `true` | Relay general UDP (except DNS/53, which stays on its own path); set `false` to disable |
+| `server` | client | — | Server address |
+| `user` | client | — | User name |
+| `decoy_sni` | client | `www.cloudflare.com` | TLS SNI used for the outer handshake |
+| `users` | server | — | Allowed user names |
+
+With unspecified `--config`, slice searches for config files in this order:
 
 1. `SLICE_CONFIG` environment variable
 2. `./config.toml`
@@ -58,34 +70,10 @@ With no CLI subcommand, the config's `mode` is used; the CLI overrides it with a
 
 Set `SLICE_TRACE=1` to log splice and UDP-association transitions to stderr.
 
-## UDP and DNS
+## Documentation
 
-The client accepts SOCKS5 **UDP ASSOCIATE** (as Xray's SOCKS outbound sends it) and relays UDP through the same TCP/TLS-PSK tunnel. The client↔server leg is always TCP; there is no raw UDP on the wire.
-
-- Destination port **53** keeps the dedicated DNS path: each query opens a fresh tunnel to the **same resolver IP/host and port 53**, rewritten as DNS-over-TCP (two-byte length prefix). If the upstream fails or times out, the client returns `SERVFAIL`.
-- Every other UDP port (including 443/QUIC, DTLS, WebRTC/STUN, ...) is forwarded as `UDP_DATA` frames over one persistent UDP-mode tunnel per association. The tunnel is created lazily on the first non-53 datagram; the server resolves domain targets and uses one IPv4 and one IPv6 UDP socket per association, so the server-side source port stays stable for the lifetime of the association (needed for DTLS). Server replies are only forwarded from addresses the association has sent to.
-- Datagrams up to the full 65,507-byte UDP payload are supported. Both ends keep bounded queues and drop on overflow rather than stalling the tunnel.
-- The local UDP socket is bound to the client's local address on an ephemeral port, accepts packets only from the SOCKS peer IP, rejects fragmented datagrams (`FRAG != 0`), and is tied to the TCP control connection: closing the control connection closes the association and its tunnel.
-- Set `udp = false` (default `true`) on the client to drop all non-53 UDP, or on the server to reject UDP associations. DNS/53 keeps working either way.
-- Compatibility: an older server that does not know `UDP_ASSOCIATE` closes the tunnel; the client logs it and disables general UDP for that association while DNS/53 continues to work.
-
-Because UDP frames share the TCP tunnel, large or bursty UDP traffic can experience TCP head-of-line blocking and is subject to TCP flow control. DNS-over-TCP to the resolver is plaintext on the server side; use DoT/DoH there separately if that hop must be encrypted.
-
-## How it works
-
-1. The client accepts SOCKS5 CONNECT or UDP ASSOCIATE (no auth; IPv4, IPv6 or domain).
-2. For CONNECT, it performs a TLS 1.3 external-PSK handshake with the server: `TLS_AES_128_GCM_SHA256`, `psk_dhe_ke` (X25519, for forward secrecy), a per-user PSK and opaque ticket-like identity, no certificates.
-3. The target request is sent inside the outer TLS as `[u8 type][u32 len][payload]`. Frame types: `REQUEST`, `DATA`, `SPLICE`, `STATUS`, `UDP_ASSOCIATE`, `UDP_DATA`.
-4. If the application's first bytes are a TLS handshake record (`0x16 0x03 0x0x`), the connection is marked splice-eligible in `REQUEST`.
-5. **Encapsulated phase:** inner handshake bytes and non-TLS traffic travel as `DATA` frames. Each payload starts with a 4-byte real length and, with `padding = true`, is zero-padded to a size class (512 to 16384 bytes, doubling). Padding is done at the frame layer because OpenSSL does not expose TLS 1.3 record padding.
-6. **Splice:** independently in each direction, when a source read begins with `0x17`, the sender writes and flushes a `SPLICE` frame, then sends that chunk and everything after it raw over TCP. The peer drains buffered plaintext and any raw bytes OpenSSL read ahead, then forwards verbatim.
-7. Non-TLS connections stay encapsulated for their lifetime.
-8. SOCKS5 half-close is supported: `close_notify` when encapsulated, TCP FIN when spliced.
-9. UDP ASSOCIATE keeps DNS/53 on fresh per-query DNS-over-TCP tunnels and relays all other UDP over one lazy, persistent VPN-like UDP-mode tunnel per association as described above.
-
-The inner TLS is never terminated by either end of the proxy. After splice, the server only copies ciphertext.
-
-OpenSSL never owns the socket: each connection uses two memory BIOs, so splicing can stop feeding OpenSSL at an exact record boundary. The external-PSK callbacks use a small unsafe `openssl-sys` shim, since the safe `openssl` crate only exposes TLS 1.2 PSK callbacks.
+- [How it works](docs/how-it-works.md) — handshake, frames, padding, splicing and the OpenSSL memory-BIO setup
+- [UDP and DNS](docs/udp-and-dns.md) — DNS-over-TCP on port 53, general UDP relay, compatibility and caveats
 
 ## Build options
 
@@ -107,22 +95,14 @@ Built and tested with Rust 1.100.
 cargo test
 ```
 
-- Unit: HKDF (RFC 5869) and HMAC-SHA256 (RFC 4231) vectors, request/frame codecs, config parsing, mode resolution and discovery order
-- Padding round-trip
-- PSK handshake interop with `openssl s_client` and `openssl s_server`
-- SOCKS5 echo (250 KB) with half-close
-- Splice in both directions, including coalesced and split records
-- Wrong-PSK rejection
-- UDP ASSOCIATE: DNS-over-TCP coexistence, general UDP echo with stable server source port, server-initiated datagrams, 32 KiB datagrams, server-side domain resolution, control-connection teardown, `udp = false` on either side, and `SERVFAIL` on upstream failure
-- A real TLS target through `curl` (skipped if `openssl` or `curl` is missing)
-- A real DNS query through Xray's SOCKS UDP outbound (manual test)
+Covers frame and request codecs, padding, config parsing and discovery, HKDF/HMAC vectors, PSK handshake interop with `openssl s_client`/`s_server`, SOCKS5 CONNECT echo and half-close, two-way splice, wrong-PSK rejection, UDP ASSOCIATE (DNS/53 and general UDP), and a real TLS target through `curl` when `openssl` and `curl` are available.
 
 ## Limitations
 
 - No decoy HTTPS fallback: clients with unknown PSK identities are simply closed.
 - No session tickets, 0-RTT or KeyUpdate.
 - One SOCKS connection per outer TLS connection; no multiplexing.
-- UDP ASSOCIATE carries UDP inside the TCP tunnel; there is no raw UDP transport, and UDP traffic is subject to TCP head-of-line blocking. DNS/53 always uses the DNS-over-TCP path. Server-side UDP source-port stability lasts only for the association lifetime.
+- UDP is carried inside the TCP tunnel and subject to TCP head-of-line blocking; see [UDP and DNS](docs/udp-and-dns.md).
 - The splice trigger is a first-byte heuristic, not a TLS record parser. A false positive splices early; bytes are still relayed unchanged.
 - Padding stops once a direction is spliced.
 - Only `TLS_AES_128_GCM_SHA256` with X25519 is supported.
