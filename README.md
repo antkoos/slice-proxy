@@ -1,8 +1,6 @@
-# slice
+# slice - P stands for pwned
 
-_P stands for pwned._
-
-A Rust prototype of a SOCKS5 proxy whose outer transport is TLS 1.3 with an external PSK (OpenSSL), with a Vision-style per-direction **splice**: once a direction starts carrying inner TLS application data, it switches to raw TCP passthrough, leaving the inner TLS as the only encryption on the wire.
+A Rust prototype of a SOCKS5 proxy whose outer transport is TLS 1.3 with an external PSK (OpenSSL), with an XTLS Vision-style per-direction **splice**: once a direction starts carrying inner TLS application data, it switches to raw TCP passthrough, leaving the inner TLS as the only encryption on the wire.
 
 > Experimental and unaudited. Do not use it to protect real traffic yet.
 
@@ -37,8 +35,6 @@ decoy_sni = "www.cloudflare.com"
 
 `listen` is the TLS-PSK listener on the server and the SOCKS5 listener on the client.
 
-> **Note:** per-user PSKs are derived from one shared `master_secret`, which every client config contains. Anyone holding it can derive any user's PSK, so `users` does not isolate users from each other.
-
 ```sh
 target/release/slice server --config server.toml
 target/release/slice client --config client.toml
@@ -48,7 +44,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 
 ## Configuration
 
-Without `--config`, the first existing file wins:
+With unspecified `--config` slice searches for config files in this order:
 
 1. `SLICE_CONFIG` environment variable
 2. `./config.toml`
@@ -56,7 +52,7 @@ Without `--config`, the first existing file wins:
 4. `$XDG_CONFIG_HOME/slice/config.toml`, else `~/.config/slice/config.toml`
 5. `/etc/slice/config.toml`
 
-An explicit `--config` path must exist. With no CLI subcommand, the config's `mode` is used; the CLI overrides it with a warning, and startup fails if neither is set. The loaded path is logged, and a warning is printed if the file is group- or world-readable.
+With no CLI subcommand, the config's `mode` is used; the CLI overrides it with a warning, and startup fails if neither is set. The loaded path is logged, and a warning is printed if the file is group- or world-readable.
 
 Set `SLICE_TRACE=1` to log splice transitions to stderr.
 
