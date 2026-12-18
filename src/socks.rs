@@ -110,6 +110,114 @@ pub async fn socks5_reply_addr(stream: &mut TcpStream, code: u8, addr: SocketAdd
     Ok(())
 }
 
+async fn socks5_client_greeting(stream: &mut TcpStream) -> Result<()> {
+    stream
+        .write_all(&[5, 1, 0])
+        .await
+        .context("upstream SOCKS5 greeting")?;
+    let mut reply = [0u8; 2];
+    stream
+        .read_exact(&mut reply)
+        .await
+        .context("upstream SOCKS5 method reply")?;
+    if reply[0] != 5 {
+        bail!("upstream is not SOCKS5");
+    }
+    if reply[1] != 0 {
+        bail!("upstream SOCKS5 requires unsupported method {}", reply[1]);
+    }
+    Ok(())
+}
+
+async fn socks5_client_request(
+    stream: &mut TcpStream,
+    cmd: u8,
+    target: &Target,
+) -> Result<(u8, Target)> {
+    let mut out = Vec::with_capacity(4 + 22);
+    out.extend_from_slice(&[5, cmd, 0]);
+    encode_target(target, &mut out)?;
+    stream
+        .write_all(&out)
+        .await
+        .context("upstream SOCKS5 request")?;
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .context("upstream SOCKS5 reply header")?;
+    if hdr[0] != 5 {
+        bail!("bad upstream SOCKS5 reply version");
+    }
+    let rep = hdr[1];
+    let bound = match hdr[3] {
+        1 => {
+            let mut b = [0u8; 6];
+            stream.read_exact(&mut b).await?;
+            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+            let port = u16::from_be_bytes([b[4], b[5]]);
+            Target::Ip(SocketAddr::new(IpAddr::V4(ip), port))
+        }
+        4 => {
+            let mut b = [0u8; 18];
+            stream.read_exact(&mut b).await?;
+            let mut o = [0u8; 16];
+            o.copy_from_slice(&b[..16]);
+            let port = u16::from_be_bytes([b[16], b[17]]);
+            Target::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(o)), port))
+        }
+        3 => {
+            let len = stream.read_u8().await? as usize;
+            let mut d = vec![0u8; len];
+            stream.read_exact(&mut d).await?;
+            let port = stream.read_u16().await?;
+            let domain = String::from_utf8(d).context("upstream SOCKS5 domain not utf8")?;
+            Target::Domain(domain, port)
+        }
+        other => bail!("unsupported upstream SOCKS5 reply address type {other}"),
+    };
+    Ok((rep, bound))
+}
+
+/// Perform a no-auth SOCKS5 CONNECT through an upstream proxy.
+pub async fn socks5_connect_upstream(stream: &mut TcpStream, target: &Target) -> Result<()> {
+    socks5_client_greeting(stream).await?;
+    let (rep, _) = socks5_client_request(stream, 1, target).await?;
+    if rep != 0 {
+        bail!("upstream SOCKS5 CONNECT failed (code {rep})");
+    }
+    Ok(())
+}
+
+/// Perform a no-auth SOCKS5 UDP ASSOCIATE and return the upstream UDP relay.
+pub async fn socks5_udp_associate_upstream(stream: &mut TcpStream) -> Result<SocketAddr> {
+    socks5_client_greeting(stream).await?;
+    let unspecified = Target::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+    let (rep, bound) = socks5_client_request(stream, 3, &unspecified).await?;
+    if rep != 0 {
+        bail!("upstream SOCKS5 UDP ASSOCIATE failed (code {rep})");
+    }
+    let peer = stream.peer_addr().context("upstream SOCKS5 peer address")?;
+    let relay = match bound {
+        Target::Ip(sa) => {
+            if sa.ip().is_unspecified() {
+                SocketAddr::new(peer.ip(), sa.port())
+            } else {
+                SocketAddr::new(sa.ip().to_canonical(), sa.port())
+            }
+        }
+        Target::Domain(domain, port) => tokio::net::lookup_host((domain.as_str(), port))
+            .await
+            .with_context(|| format!("resolve upstream UDP relay {domain}:{port}"))?
+            .next()
+            .ok_or_else(|| anyhow!("no addresses for upstream UDP relay {domain}:{port}"))?,
+    };
+    if relay.port() == 0 {
+        bail!("upstream SOCKS5 returned UDP relay port 0");
+    }
+    Ok(relay)
+}
+
 /// Encode a target in SOCKS5 address form (ATYP + address + port).
 pub fn encode_target(target: &Target, out: &mut Vec<u8>) -> Result<()> {
     match target {

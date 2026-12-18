@@ -41,6 +41,7 @@ async fn spawn_slice_server_opts(
         users: users.iter().map(|s| s.to_string()).collect(),
         padding: true,
         udp,
+        test_allow_non_global: true,
     };
     let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -67,7 +68,9 @@ async fn spawn_slice_client(
         master_secret: master_hex.to_string(),
         padding: true,
         udp: true,
+        routing: slice_proxy::routing::RoutingTable::build(None, &[], &[]).unwrap(),
         decoy_sni: "www.example.com".to_string(),
+        test_allow_non_global: true,
     };
     let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -105,7 +108,9 @@ async fn spawn_slice_client_with_dns_port_opts(
         master_secret: master_hex.to_string(),
         padding: true,
         udp,
+        routing: slice_proxy::routing::RoutingTable::build(None, &[], &[]).unwrap(),
         decoy_sni: "www.example.com".to_string(),
+        test_allow_non_global: true,
     };
     let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -144,9 +149,23 @@ async fn socks_connect(proxy: &str, host: &str, port: u16) -> std::io::Result<Tc
             "bad socks method reply",
         ));
     }
-    let mut req = vec![5u8, 1, 0, 3];
-    req.push(host.len() as u8);
-    req.extend_from_slice(host.as_bytes());
+    let mut req = vec![5u8, 1, 0];
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => {
+                req.push(1);
+                req.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                req.push(4);
+                req.extend_from_slice(&v6.octets());
+            }
+        }
+    } else {
+        req.push(3);
+        req.push(host.len() as u8);
+        req.extend_from_slice(host.as_bytes());
+    }
     req.extend_from_slice(&port.to_be_bytes());
     s.write_all(&req).await?;
     let mut reply = [0u8; 10];
@@ -785,4 +804,510 @@ async fn real_tls_via_curl_splices_if_tools_available() {
         String::from_utf8_lossy(&output.stderr),
         body
     );
+}
+
+// ---------------------------------------------------------------------------
+// Client-side routing tests
+// ---------------------------------------------------------------------------
+
+use slice_proxy::routing::{
+    OutboundConfig, OutboundKind, PortSpec, Protocol, RouteConfig, RoutingTable,
+};
+use slice_proxy::socks::{encode_target, parse_target};
+use std::sync::{Arc, Mutex};
+
+async fn spawn_slice_server_allow(
+    master_hex: &str,
+    users: &[&str],
+    udp: bool,
+    allow_non_global: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let cfg = ServerConfig {
+        listen: addr.clone(),
+        master_secret: master_hex.to_string(),
+        users: users.iter().map(|s| s.to_string()).collect(),
+        padding: true,
+        udp,
+        test_allow_non_global: allow_non_global,
+    };
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cfg = cfg.clone();
+            tokio::spawn(async move {
+                let _ = handle_server(stream, &cfg).await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+fn test_client_cfg(
+    server: &str,
+    udp: bool,
+    routing: RoutingTable,
+    allow_non_global: bool,
+) -> ClientConfig {
+    ClientConfig {
+        listen: "127.0.0.1:0".to_string(),
+        server: server.to_string(),
+        user: "alice".to_string(),
+        master_secret: MASTER_HEX.to_string(),
+        padding: true,
+        udp,
+        routing,
+        decoy_sni: "www.example.com".to_string(),
+        test_allow_non_global: allow_non_global,
+    }
+}
+
+async fn spawn_custom_client_dns(
+    cfg: ClientConfig,
+    dns_port: u16,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let mut cfg = cfg;
+    cfg.listen = addr.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cfg = cfg.clone();
+            tokio::spawn(async move {
+                let _ = handle_client_with_dns_port(stream, &cfg, dns_port).await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn read_target_after_atyp(s: &mut TcpStream, atyp: u8) -> std::io::Result<Target> {
+    let mut b = vec![atyp];
+    match atyp {
+        1 => {
+            let mut x = [0u8; 6];
+            s.read_exact(&mut x).await?;
+            b.extend_from_slice(&x);
+        }
+        4 => {
+            let mut x = [0u8; 18];
+            s.read_exact(&mut x).await?;
+            b.extend_from_slice(&x);
+        }
+        3 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l).await?;
+            b.push(l[0]);
+            let mut x = vec![0u8; l[0] as usize + 2];
+            s.read_exact(&mut x).await?;
+            b.extend_from_slice(&x);
+        }
+        _ => return Err(std::io::Error::new(std::io::ErrorKind::Other, "bad atyp")),
+    }
+    parse_target(&b)
+        .map(|(t, _)| t)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+}
+
+/// Minimal no-auth SOCKS5 TCP CONNECT upstream that records requested targets.
+async fn spawn_fake_socks5_tcp_upstream(
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_task = seen.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let seen = seen_task.clone();
+            tokio::spawn(async move {
+                let mut g = [0u8; 2];
+                if s.read_exact(&mut g).await.is_err() {
+                    return;
+                }
+                let mut m = vec![0u8; g[1] as usize];
+                if s.read_exact(&mut m).await.is_err() {
+                    return;
+                }
+                if s.write_all(&[5, 0]).await.is_err() {
+                    return;
+                }
+                let mut hdr = [0u8; 4];
+                if s.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let target = match read_target_after_atyp(&mut s, hdr[3]).await {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
+                seen.lock().unwrap().push(target.connect_string());
+                if hdr[1] != 1 {
+                    let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    return;
+                }
+                match TcpStream::connect(target.connect_string()).await {
+                    Ok(mut up) => {
+                        if s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.is_err() {
+                            return;
+                        }
+                        let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                    }
+                    Err(_) => {
+                        let _ = s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    }
+                }
+            });
+        }
+    });
+    (addr, seen, handle)
+}
+
+/// Minimal no-auth SOCKS5 TCP control + UDP ASSOCIATE upstream that forwards
+/// datagrams to their parsed target and records target strings.
+async fn spawn_fake_socks5_udp_upstream(
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_task = seen.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((mut ctrl, _)) = listener.accept().await {
+            let seen = seen_task.clone();
+            tokio::spawn(async move {
+                let mut g = [0u8; 2];
+                if ctrl.read_exact(&mut g).await.is_err() {
+                    return;
+                }
+                let mut m = vec![0u8; g[1] as usize];
+                if ctrl.read_exact(&mut m).await.is_err() {
+                    return;
+                }
+                if ctrl.write_all(&[5, 0]).await.is_err() {
+                    return;
+                }
+                let mut hdr = [0u8; 4];
+                if ctrl.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                if hdr[1] != 3 {
+                    let _ = ctrl.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    return;
+                }
+                if read_target_after_atyp(&mut ctrl, hdr[3]).await.is_err() {
+                    return;
+                }
+                let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let relay_addr = relay.local_addr().unwrap();
+                let mut reply = vec![5u8, 0, 0];
+                encode_target(&Target::Ip(relay_addr), &mut reply).unwrap();
+                if ctrl.write_all(&reply).await.is_err() {
+                    return;
+                }
+                let fwd = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let mut cbuf = vec![0u8; 65_535];
+                let mut fbuf = vec![0u8; 65_535];
+                let mut client: Option<SocketAddr> = None;
+                let mut ctrl_buf = [0u8; 1];
+                loop {
+                    tokio::select! {
+                        r = ctrl.read(&mut ctrl_buf) => {
+                            match r {
+                                Ok(0) | Err(_) => return,
+                                _ => {}
+                            }
+                        }
+                        r = relay.recv_from(&mut cbuf) => {
+                            let Ok((n, src)) = r else { return; };
+                            let Ok(d) = parse_udp_datagram(&cbuf[..n]) else { continue; };
+                            seen.lock().unwrap().push(d.target.connect_string());
+                            client = Some(src);
+                            let dest = match &d.target {
+                                Target::Ip(sa) => *sa,
+                                Target::Domain(dom, port) => {
+                                    match tokio::net::lookup_host((dom.as_str(), *port)).await {
+                                        Ok(mut it) => match it.next() {
+                                            Some(a) => a,
+                                            None => continue,
+                                        },
+                                        Err(_) => continue,
+                                    }
+                                }
+                            };
+                            let _ = fwd.send_to(d.payload, dest).await;
+                        }
+                        r = fwd.recv_from(&mut fbuf) => {
+                            let Ok((n, src)) = r else { return; };
+                            let Some(cli) = client else { continue; };
+                            let Ok(pkt) = encode_udp_datagram(&Target::Ip(src), &fbuf[..n]) else { continue; };
+                            let _ = relay.send_to(&pkt, cli).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, seen, handle)
+}
+
+#[tokio::test]
+async fn tcp_routing_direct_block_and_socks5() {
+    let (echo_host, echo_port) = spawn_echo_server().await;
+    let _ = echo_host;
+    let (upstream, seen, upstream_task) = spawn_fake_socks5_tcp_upstream().await;
+
+    let routing = RoutingTable::build(
+        Some("block"),
+        &[
+            RouteConfig {
+                outbound: "direct".to_string(),
+                protocol: Protocol::Tcp,
+                domains: vec![],
+                ips: vec!["127.0.0.1/32".to_string()],
+                ports: vec![PortSpec::Int(echo_port)],
+            },
+            RouteConfig {
+                outbound: "up".to_string(),
+                protocol: Protocol::Tcp,
+                domains: vec!["localhost".to_string()],
+                ips: vec![],
+                ports: vec![PortSpec::Int(echo_port)],
+            },
+            RouteConfig {
+                outbound: "block".to_string(),
+                protocol: Protocol::Both,
+                domains: vec![".blocked.test".to_string()],
+                ips: vec![],
+                ports: vec![],
+            },
+        ],
+        &[OutboundConfig {
+            name: "up".to_string(),
+            kind: OutboundKind::Socks5,
+            server: upstream,
+        }],
+    )
+    .unwrap();
+    // Unreachable proxy address: any accidental proxy use would fail.
+    let cfg = test_client_cfg("127.0.0.1:1", true, routing, true);
+    let (socks, _ch) = spawn_custom_client_dns(cfg, 53).await;
+
+    // Direct route works without any slice server.
+    let mut s = socks_connect(&socks, "127.0.0.1", echo_port).await.unwrap();
+    s.write_all(b"direct-path").await.unwrap();
+    assert_eq!(read_exact_to(&mut s, 11).await, b"direct-path");
+
+    // Named SOCKS5 outbound forwards the domain target unchanged.
+    let mut s = socks_connect(&socks, "localhost", echo_port).await.unwrap();
+    s.write_all(b"upstream-path").await.unwrap();
+    assert_eq!(read_exact_to(&mut s, 13).await, b"upstream-path");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[format!("localhost:{echo_port}")]
+    );
+
+    // Block route and default block both fail with SOCKS reply 2.
+    for host in ["www.blocked.test", "blocked.test", "1.1.1.1"] {
+        let err = socks_connect(&socks, host, 80).await.unwrap_err();
+        assert!(err.to_string().contains("code 2"), "{host}: {err}");
+    }
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn udp_route_direct_stable_source_and_source_filter() {
+    let (echo_addr, echo_task) = spawn_udp_echo_server().await;
+    let routing = RoutingTable::build(Some("direct"), &[], &[]).unwrap();
+    let cfg = test_client_cfg("127.0.0.1:1", true, routing, true);
+    let (socks, _ch) = spawn_custom_client_dns(cfg, 53).await;
+
+    let (_control, relay_addr) = socks_udp_associate(&socks).await.unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 65_535];
+    let target = Target::Ip(echo_addr);
+    let mut ports = Vec::new();
+    for msg in [b"one".as_slice(), b"two".as_slice()] {
+        let pkt = encode_udp_datagram(&target, msg).unwrap();
+        udp.send_to(&pkt, relay_addr).await.unwrap();
+        let (n, from) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+            .await
+            .expect("direct UDP response timed out")
+            .unwrap();
+        assert_eq!(from, relay_addr);
+        let reply = parse_udp_datagram(&buf[..n]).unwrap();
+        assert_eq!(reply.target, target);
+        assert_eq!(&reply.payload[2..], msg);
+        ports.push(u16::from_be_bytes([reply.payload[0], reply.payload[1]]));
+    }
+    // Same per-association direct socket => stable source port.
+    assert_eq!(ports[0], ports[1]);
+
+    // A datagram from an address never contacted must not be relayed back.
+    let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let direct_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ports[0]);
+    rogue.send_to(b"unsolicited", direct_addr).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_millis(250), udp.recv_from(&mut buf)).await;
+    assert!(
+        res.is_err(),
+        "unexpected datagram leaked from uncontacted source"
+    );
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn udp_route_socks5_upstream_roundtrip() {
+    let (echo_addr, echo_task) = spawn_udp_echo_server().await;
+    let (upstream, seen, upstream_task) = spawn_fake_socks5_udp_upstream().await;
+    let routing = RoutingTable::build(
+        Some("up"),
+        &[],
+        &[OutboundConfig {
+            name: "up".to_string(),
+            kind: OutboundKind::Socks5,
+            server: upstream,
+        }],
+    )
+    .unwrap();
+    let cfg = test_client_cfg("127.0.0.1:1", true, routing, true);
+    let (socks, _ch) = spawn_custom_client_dns(cfg, 53).await;
+
+    let (_control, relay_addr) = socks_udp_associate(&socks).await.unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 65_535];
+    let target = Target::Ip(echo_addr);
+    let pkt = encode_udp_datagram(&target, b"via-upstream").unwrap();
+    udp.send_to(&pkt, relay_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+        .await
+        .expect("socks5 UDP response timed out")
+        .unwrap();
+    let reply = parse_udp_datagram(&buf[..n]).unwrap();
+    assert_eq!(reply.target, target);
+    assert_eq!(&reply.payload[2..], b"via-upstream");
+    assert_eq!(seen.lock().unwrap().as_slice(), &[echo_addr.to_string()]);
+    upstream_task.abort();
+    echo_task.abort();
+}
+
+#[tokio::test]
+async fn dns_port_can_route_direct_with_general_udp_disabled() {
+    // Fake plain-UDP DNS resolver (no TCP length prefix).
+    let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = dns_sock.local_addr().unwrap();
+    let dns_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((n, src)) = dns_sock.recv_from(&mut buf).await else {
+                return;
+            };
+            let _ = dns_sock.send_to(&dns_response(&buf[..n]), src).await;
+        }
+    });
+
+    let routing = RoutingTable::build(
+        Some("proxy"),
+        &[RouteConfig {
+            outbound: "direct".to_string(),
+            protocol: Protocol::Udp,
+            domains: vec![],
+            ips: vec![],
+            ports: vec![PortSpec::Int(dns_addr.port())],
+        }],
+        &[],
+    )
+    .unwrap();
+    let cfg = test_client_cfg("127.0.0.1:1", false, routing, true);
+    let (socks, _ch) = spawn_custom_client_dns(cfg, dns_addr.port()).await;
+
+    let (_control, relay_addr) = socks_udp_associate(&socks).await.unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buf = [0u8; 65_535];
+    let query = dns_query(0x4242, "direct.dns");
+    let target = Target::Ip(dns_addr);
+    let pkt = encode_udp_datagram(&target, &query).unwrap();
+    udp.send_to(&pkt, relay_addr).await.unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+        .await
+        .expect("direct DNS response timed out")
+        .unwrap();
+    let reply = parse_udp_datagram(&buf[..n]).unwrap();
+    assert_eq!(reply.target, target);
+    assert_eq!(reply.payload, dns_response(&query));
+
+    // Blocking port 53 drops silently: no synthesized SERVFAIL.
+    let block_routing = RoutingTable::build(
+        Some("proxy"),
+        &[RouteConfig {
+            outbound: "block".to_string(),
+            protocol: Protocol::Udp,
+            domains: vec![],
+            ips: vec![],
+            ports: vec![PortSpec::Int(dns_addr.port())],
+        }],
+        &[],
+    )
+    .unwrap();
+    let cfg = test_client_cfg("127.0.0.1:1", true, block_routing, true);
+    let (socks, _ch2) = spawn_custom_client_dns(cfg, dns_addr.port()).await;
+    let (_control, relay_addr) = socks_udp_associate(&socks).await.unwrap();
+    let udp2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp2.send_to(&pkt, relay_addr).await.unwrap();
+    let res = tokio::time::timeout(Duration::from_millis(300), udp2.recv_from(&mut buf)).await;
+    assert!(res.is_err(), "blocked DNS must not receive a response");
+    dns_task.abort();
+}
+
+#[tokio::test]
+async fn non_global_guards_on_client_and_server() {
+    let (echo_host, echo_port) = spawn_echo_server().await;
+    let _ = echo_host;
+
+    // Client proxy rejects a literal non-global IP before dialing the server.
+    let routing = RoutingTable::build(None, &[], &[]).unwrap();
+    let cfg = test_client_cfg("127.0.0.1:1", true, routing.clone(), false);
+    let (socks, _ch) = spawn_custom_client_dns(cfg, 53).await;
+    let err = socks_connect(&socks, "127.0.0.1", echo_port)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("code 2"), "{err}");
+
+    // Client named SOCKS5 outbound rejects a literal non-global IP too.
+    let up_routing = RoutingTable::build(
+        Some("up"),
+        &[],
+        &[OutboundConfig {
+            name: "up".to_string(),
+            kind: OutboundKind::Socks5,
+            server: "127.0.0.1:1".to_string(),
+        }],
+    )
+    .unwrap();
+    let up_cfg = test_client_cfg("127.0.0.1:1", true, up_routing, false);
+    let (up_socks, _ch) = spawn_custom_client_dns(up_cfg, 53).await;
+    let err = socks_connect(&up_socks, "127.0.0.1", echo_port)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("code 2"), "{err}");
+
+    // Server backstop: client permits local targets, server refuses them.
+    let (server, _sh) = spawn_slice_server_allow(MASTER_HEX, &["alice"], true, false).await;
+    let (socks, _ch2) = spawn_slice_client_with_dns_port(&server, "alice", MASTER_HEX, 53).await;
+    let mut s = socks_connect(&socks, "127.0.0.1", echo_port).await.unwrap();
+    let _ = s.write_all(b"ping").await;
+    let mut b = [0u8; 4];
+    match tokio::time::timeout(Duration::from_secs(5), s.read(&mut b)).await {
+        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {}
+        Ok(Ok(n)) => panic!("server relayed {n} bytes to a non-global target"),
+    }
+
+    // Server UDP backstop drops datagrams to literal non-global targets.
+    let (echo_addr_udp, echo_task) = spawn_udp_echo_server().await;
+    let (server, _sh2) = spawn_slice_server_allow(MASTER_HEX, &["alice"], true, false).await;
+    let (socks, _ch3) = spawn_slice_client_with_dns_port(&server, "alice", MASTER_HEX, 53).await;
+    let (_control, relay_addr) = socks_udp_associate(&socks).await.unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let pkt = encode_udp_datagram(&Target::Ip(echo_addr_udp), b"blocked").unwrap();
+    udp.send_to(&pkt, relay_addr).await.unwrap();
+    let mut buf = [0u8; 1024];
+    let res = tokio::time::timeout(Duration::from_millis(300), udp.recv_from(&mut buf)).await;
+    assert!(res.is_err(), "server relayed UDP to a non-global target");
+    echo_task.abort();
 }

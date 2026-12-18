@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::crypto::hmac_sha256;
+use crate::routing::{OutboundConfig, RouteConfig, RoutingTable};
 use crate::tls::PskResolver;
 
 fn default_true() -> bool {
@@ -49,6 +50,17 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub udp: bool,
 
+    // Client-mode routing fields.
+    /// Outbound used when no rule matches; built-ins are "proxy", "direct"
+    /// and "block". Defaults to "proxy".
+    pub default_outbound: Option<String>,
+    /// Additional named SOCKS5 (no-auth) outbounds.
+    #[serde(default)]
+    pub outbounds: Vec<OutboundConfig>,
+    /// Ordered routing rules; first match wins.
+    #[serde(default)]
+    pub routes: Vec<RouteConfig>,
+
     // Client-mode fields.
     pub server: Option<String>,
     pub user: Option<String>,
@@ -69,7 +81,11 @@ pub struct ClientConfig {
     pub master_secret: String,
     pub padding: bool,
     pub udp: bool,
+    pub routing: RoutingTable,
     pub decoy_sni: String,
+    /// Test-only escape hatch: permit non-global literal/resolved targets.
+    #[doc(hidden)]
+    pub test_allow_non_global: bool,
 }
 
 /// Validated server view derived from the unified Config.
@@ -80,6 +96,9 @@ pub struct ServerConfig {
     pub users: Vec<String>,
     pub padding: bool,
     pub udp: bool,
+    /// Test-only escape hatch: permit non-global literal/resolved targets.
+    #[doc(hidden)]
+    pub test_allow_non_global: bool,
 }
 
 pub fn decode_master(hex_str: &str) -> Result<[u8; 32]> {
@@ -122,6 +141,11 @@ impl Config {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow!("client mode requires 'user'"))?;
+        let routing = RoutingTable::build(
+            self.default_outbound.as_deref(),
+            &self.routes,
+            &self.outbounds,
+        )?;
         Ok(ClientConfig {
             listen: self.listen.clone(),
             server,
@@ -129,7 +153,9 @@ impl Config {
             master_secret: self.master_secret.clone(),
             padding: self.padding,
             udp: self.udp,
+            routing,
             decoy_sni: self.decoy_sni.clone(),
+            test_allow_non_global: false,
         })
     }
 
@@ -144,12 +170,17 @@ impl Config {
         if self.users.iter().any(|u| u.trim().is_empty()) {
             bail!("'users' must not contain empty names");
         }
+        if self.default_outbound.is_some() || !self.outbounds.is_empty() || !self.routes.is_empty()
+        {
+            bail!("routing rules and outbounds are client-only");
+        }
         Ok(ServerConfig {
             listen: self.listen.clone(),
             master_secret: self.master_secret.clone(),
             users: self.users.clone(),
             padding: self.padding,
             udp: self.udp,
+            test_allow_non_global: false,
         })
     }
 }
@@ -470,5 +501,119 @@ typ = "x"
             cwd_cfg
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn routing_config_parses_and_is_client_only() {
+        let text = format!(
+            r#"
+mode = "client"
+listen = "127.0.0.1:1080"
+master_secret = "{MASTER}"
+server = "proxy.example:8443"
+user = "alice"
+default_outbound = "up"
+
+[[outbounds]]
+name = "up"
+type = "socks5"
+server = "127.0.0.1:1080"
+
+[[routes]]
+outbound = "direct"
+domains = [".lan", "*.corp.example", "exact.example"]
+ips = ["10.0.0.0/8", "fd00::/8"]
+ports = [80, "8000-8100"]
+
+[[routes]]
+outbound = "block"
+protocol = "udp"
+ports = [53]
+"#
+        );
+        let cfg: Config = toml::from_str(&text).unwrap();
+        let cc = cfg.client_config().unwrap();
+        let direct = cc
+            .routing
+            .select(
+                &crate::frame::Target::Domain("printer.lan".into(), 80),
+                crate::routing::Protocol::Tcp,
+            )
+            .clone();
+        assert!(matches!(direct, crate::routing::Outbound::Direct));
+        let blocked = cc
+            .routing
+            .select(
+                &crate::frame::Target::Domain("example.com".into(), 53),
+                crate::routing::Protocol::Udp,
+            )
+            .clone();
+        assert!(matches!(blocked, crate::routing::Outbound::Block));
+        let default_up = cc
+            .routing
+            .select(
+                &crate::frame::Target::Domain("example.com".into(), 443),
+                crate::routing::Protocol::Tcp,
+            )
+            .clone();
+        assert_eq!(
+            default_up,
+            crate::routing::Outbound::Socks5 {
+                server: "127.0.0.1:1080".to_string()
+            }
+        );
+
+        // Server mode refuses routing fields.
+        let server = format!(
+            r#"
+mode = "server"
+listen = "0.0.0.0:8443"
+master_secret = "{MASTER}"
+users = ["alice"]
+default_outbound = "direct"
+"#
+        );
+        let cfg: Config = toml::from_str(&server).unwrap();
+        assert!(cfg.server_config().is_err());
+
+        // Reserved/duplicate outbound names and unknown references are rejected.
+        for bad in [
+            format!(
+                r#"
+listen = "127.0.0.1:1080"
+master_secret = "{MASTER}"
+server = "p:1"
+user = "alice"
+default_outbound = "missing"
+"#
+            ),
+            format!(
+                r#"
+listen = "127.0.0.1:1080"
+master_secret = "{MASTER}"
+server = "p:1"
+user = "alice"
+
+[[outbounds]]
+name = "proxy"
+type = "socks5"
+server = "127.0.0.1:1080"
+"#
+            ),
+            format!(
+                r#"
+listen = "127.0.0.1:1080"
+master_secret = "{MASTER}"
+server = "p:1"
+user = "alice"
+
+[[routes]]
+outbound = "nope"
+"#
+            ),
+        ] {
+            let cfg: Config = toml::from_str(&bad).unwrap();
+            assert!(cfg.client_config().is_err(), "expected error for {bad}");
+        }
     }
 }

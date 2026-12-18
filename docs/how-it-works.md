@@ -8,7 +8,7 @@
 6. **Splice:** independently in each direction, when a source read begins with `0x17`, the sender writes and flushes a `SPLICE` frame, then sends that chunk and everything after it raw over TCP. The peer drains buffered plaintext and any raw bytes OpenSSL read ahead, then forwards verbatim.
 7. Non-TLS connections stay encapsulated for their lifetime.
 8. SOCKS5 half-close is supported: `close_notify` when encapsulated, TCP FIN when spliced.
-9. UDP ASSOCIATE keeps DNS/53 on fresh per-query DNS-over-TCP tunnels and relays all other UDP over one lazy, persistent VPN-like UDP-mode tunnel per association, as described in [UDP and DNS](udp-and-dns.md).
+9. UDP ASSOCIATE routes each datagram client-side by destination; with the default `proxy` outbound, DNS/53 stays on fresh per-query DNS-over-TCP tunnels and all other UDP uses one lazy, persistent UDP-mode tunnel per association, as described in [UDP and DNS](udp-and-dns.md) and [Routing](routing.md).
 
 The inner TLS is never terminated by either end of the proxy. After splice, the server only copies ciphertext.
 

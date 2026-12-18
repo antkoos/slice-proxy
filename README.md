@@ -52,11 +52,16 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 | `listen` | both | — | TLS-PSK listener (server) or SOCKS5 listener (client) |
 | `master_secret` | both | — | 32-byte hex secret, same on both sides |
 | `padding` | both | `true` | Pad encapsulated `DATA` frames to size classes |
-| `udp` | both | `true` | Relay general UDP (except DNS/53, which stays on its own path); set `false` to disable |
+| `udp` | both | `true` | Relay general UDP (DNS/53 routing stays active); set `false` to disable non-53 UDP |
 | `server` | client | — | Server address |
 | `user` | client | — | User name |
 | `decoy_sni` | client | `www.cloudflare.com` | TLS SNI used for the outer handshake |
+| `default_outbound` | client | `"proxy"` | Outbound for unmatched traffic: `proxy`, `direct`, `block`, or a named outbound |
+| `[[routes]]` | client | — | Ordered first-match rules: `outbound`, optional `protocol`, `domains`, `ips`, `ports` |
+| `[[outbounds]]` | client | — | Named no-auth SOCKS5 upstreams: `name`, `type = "socks5"`, `server` |
 | `users` | server | — | Allowed user names |
+
+See [Routing](docs/routing.md) for rule syntax, client-side outbounds, UDP/DNS routing and local-IP guards.
 
 With unspecified `--config`, slice searches for config files in this order:
 
@@ -74,6 +79,7 @@ Set `SLICE_TRACE=1` to log splice and UDP-association transitions to stderr.
 
 - [How it works](docs/how-it-works.md) — handshake, frames, padding, splicing and the OpenSSL memory-BIO setup
 - [UDP and DNS](docs/udp-and-dns.md) — DNS-over-TCP on port 53, general UDP relay, compatibility and caveats
+- [Routing](docs/routing.md) — client-side rules, outbounds, UDP/DNS routing and non-global guards
 
 ## Build options
 
@@ -95,7 +101,7 @@ Built and tested with Rust 1.100.
 cargo test
 ```
 
-Covers frame and request codecs, padding, config parsing and discovery, HKDF/HMAC vectors, PSK handshake interop with `openssl s_client`/`s_server`, SOCKS5 CONNECT echo and half-close, two-way splice, wrong-PSK rejection, UDP ASSOCIATE (DNS/53 and general UDP), and a real TLS target through `curl` when `openssl` and `curl` are available.
+Covers frame and request codecs, padding, config parsing and discovery, HKDF/HMAC vectors, PSK handshake interop with `openssl s_client`/`s_server`, SOCKS5 CONNECT echo and half-close, two-way splice, wrong-PSK rejection, UDP ASSOCIATE (DNS/53 and general UDP), client-side routing (`direct`, `block`, named SOCKS5 TCP/UDP, DNS/53 routing), client/server non-global guards, and a real TLS target through `curl` when `openssl` and `curl` are available.
 
 ## Limitations
 

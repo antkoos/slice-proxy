@@ -18,9 +18,12 @@ use crate::frame::{
     Target, FRAME_DATA, FRAME_REQUEST, FRAME_SPLICE, FRAME_STATUS, FRAME_UDP_ASSOCIATE,
     FRAME_UDP_DATA, MAX_UDP_FRAME_PAYLOAD,
 };
+use crate::routing::{
+    canonical_addr, is_non_global, target_ip_is_non_global, target_port, Outbound, Protocol,
+};
 use crate::socks::{
-    encode_udp_datagram, parse_udp_datagram, socks5_handshake, socks5_reply, socks5_reply_addr,
-    SocksCommand,
+    encode_udp_datagram, parse_udp_datagram, socks5_connect_upstream, socks5_handshake,
+    socks5_reply, socks5_reply_addr, socks5_udp_associate_upstream, SocksCommand,
 };
 use crate::tls::{client_handshake, server_handshake, TlsReader, TlsWriter};
 
@@ -73,6 +76,16 @@ pub async fn run_client(cfg: ClientConfig) -> Result<()> {
         .await
         .with_context(|| format!("bind {}", cfg.listen))?;
     eprintln!("slice SOCKS5 listening on {}", cfg.listen);
+    if cfg.routing.has_direct() {
+        if let Ok(addr) = listener.local_addr() {
+            if !addr.ip().is_loopback() {
+                eprintln!(
+                    "warning: direct routes are enabled and the SOCKS5 listener {} is not loopback; clients can reach this host's LAN/localhost",
+                    addr
+                );
+            }
+        }
+    }
     let cfg = Arc::new(cfg);
     loop {
         tokio::select! {
@@ -160,6 +173,102 @@ async fn request_tunnel(
 }
 
 async fn handle_connect(
+    mut local: TcpStream,
+    cfg: &ClientConfig,
+    auth: &ClientAuth,
+    target: Target,
+) -> Result<()> {
+    let outbound = cfg.routing.select(&target, Protocol::Tcp).clone();
+    match outbound {
+        Outbound::Block => {
+            trace(&format!(
+                "client: route TCP {} -> block",
+                target.connect_string()
+            ));
+            socks5_reply(&mut local, 2).await?;
+            Ok(())
+        }
+        Outbound::Direct => {
+            trace(&format!(
+                "client: route TCP {} -> direct",
+                target.connect_string()
+            ));
+            handle_connect_direct(local, &target).await
+        }
+        Outbound::Socks5 { server } => {
+            trace(&format!(
+                "client: route TCP {} -> socks5 {}",
+                target.connect_string(),
+                server
+            ));
+            if !cfg.test_allow_non_global && target_ip_is_non_global(&target) {
+                trace("client: refusal: non-global target through socks5 outbound");
+                socks5_reply(&mut local, 2).await?;
+                return Ok(());
+            }
+            handle_connect_socks5(local, &server, &target).await
+        }
+        Outbound::Proxy => {
+            trace(&format!(
+                "client: route TCP {} -> proxy",
+                target.connect_string()
+            ));
+            if !cfg.test_allow_non_global && target_ip_is_non_global(&target) {
+                trace("client: refusal: non-global target through proxy");
+                socks5_reply(&mut local, 2).await?;
+                return Ok(());
+            }
+            handle_connect_proxy(local, cfg, auth, target).await
+        }
+    }
+}
+
+async fn handle_connect_direct(mut local: TcpStream, target: &Target) -> Result<()> {
+    let dest = target.connect_string();
+    let mut upstream = match TcpStream::connect(&dest).await {
+        Ok(s) => s,
+        Err(e) => {
+            trace(&format!("client: direct connect to {dest} failed: {e}"));
+            socks5_reply(&mut local, 1).await?;
+            return Ok(());
+        }
+    };
+    let _ = upstream.set_nodelay(true);
+    socks5_reply(&mut local, 0).await?;
+    if let Err(e) = tokio::io::copy_bidirectional(&mut local, &mut upstream).await {
+        trace(&format!("client: direct relay to {dest} failed: {e}"));
+    }
+    Ok(())
+}
+
+async fn handle_connect_socks5(mut local: TcpStream, server: &str, target: &Target) -> Result<()> {
+    let mut upstream = match TcpStream::connect(server).await {
+        Ok(s) => s,
+        Err(e) => {
+            trace(&format!(
+                "client: connect socks5 outbound {server} failed: {e}"
+            ));
+            socks5_reply(&mut local, 1).await?;
+            return Ok(());
+        }
+    };
+    let _ = upstream.set_nodelay(true);
+    if let Err(e) = socks5_connect_upstream(&mut upstream, target).await {
+        trace(&format!(
+            "client: socks5 outbound {server} failed for {}: {e:#}",
+            target.connect_string()
+        ));
+        socks5_reply(&mut local, 1).await?;
+        return Ok(());
+    }
+    socks5_reply(&mut local, 0).await?;
+    if let Err(e) = tokio::io::copy_bidirectional(&mut local, &mut upstream).await {
+        trace(&format!("client: socks5 relay via {server} failed: {e}"));
+    }
+    Ok(())
+}
+
+async fn handle_connect_proxy(
     mut local: TcpStream,
     cfg: &ClientConfig,
     auth: &ClientAuth,
@@ -294,18 +403,39 @@ async fn handle_udp_associate(
     let mut buf = vec![0u8; 65_535];
     let mut client_udp: Option<SocketAddr> = None;
 
-    // General UDP is carried over one lazy, persistent tunnel per association.
-    // DNS/53 continues to use a fresh DNS-over-TCP tunnel per query.
-    let mut udp_enabled = cfg.udp;
-    let mut udp_out: Option<mpsc::Sender<(Target, Vec<u8>)>> = None;
-    let mut udp_in: Option<mpsc::Receiver<(Target, Vec<u8>)>> = None;
-    let mut udp_task: Option<tokio::task::JoinHandle<()>> = None;
-    if udp_enabled {
-        let (tx, rx, task) = spawn_udp_tunnel(&cfg, &auth);
-        udp_out = Some(tx);
-        udp_in = Some(rx);
-        udp_task = Some(task);
+    // All outbound workers send responses back through one queue.
+    let (resp_tx, mut resp_rx) = mpsc::channel::<(Target, Vec<u8>)>(UDP_QUEUE);
+
+    // General UDP over one lazy, persistent tunnel per association. DNS/53
+    // keeps using a fresh DNS-over-TCP tunnel per query when routed to proxy.
+    let mut proxy_out: Option<mpsc::Sender<(Target, Vec<u8>)>> = None;
+    let mut proxy_task: Option<tokio::task::JoinHandle<()>> = None;
+    if cfg.udp {
+        let (tx, rx) = mpsc::channel(UDP_QUEUE);
+        let task = tokio::spawn(run_udp_tunnel(
+            (*cfg).clone(),
+            (*auth).clone(),
+            rx,
+            resp_tx.clone(),
+        ));
+        proxy_out = Some(tx);
+        proxy_task = Some(task);
     }
+
+    // Direct outbound: one pair of per-association sockets (stable source
+    // ports) with contacted-source filtering for replies.
+    let mut direct_out: Option<mpsc::Sender<(Target, Vec<u8>)>> = None;
+    let mut direct_task: Option<tokio::task::JoinHandle<()>> = None;
+    if cfg.routing.has_direct() {
+        let (tx, rx) = mpsc::channel(UDP_QUEUE);
+        let task = tokio::spawn(run_direct_udp(rx, resp_tx.clone()));
+        direct_out = Some(tx);
+        direct_task = Some(task);
+    }
+
+    // Named SOCKS5 outbounds get a worker lazily, keyed by upstream address.
+    let mut socks5_out: HashMap<String, mpsc::Sender<(Target, Vec<u8>)>> = HashMap::new();
+    let mut socks5_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     loop {
         tokio::select! {
@@ -337,112 +467,162 @@ async fn handle_udp_associate(
                 client_udp = Some(src);
                 let target = datagram.target.clone();
                 let payload = datagram.payload.to_vec();
-                if target_port(&target) == dns_port {
-                    let udp = udp.clone();
-                    let cfg = cfg.clone();
-                    let auth = auth.clone();
-                    tasks.spawn(async move {
-                        let result = tokio::time::timeout(
-                            DNS_TIMEOUT,
-                            dns_query_via_tunnel(&cfg, &auth, &target, &payload),
-                        )
-                        .await;
-                        let response = match result {
-                            Ok(Ok(response)) => response,
-                            Ok(Err(e)) => {
-                                trace(&format!(
-                                    "client: DNS over TCP to {} failed: {e:#}",
-                                    target.connect_string()
-                                ));
-                                match servfail(&payload) {
-                                    Some(r) => r,
-                                    None => return,
+                let is_dns = target_port(&target) == dns_port;
+                if !is_dns && !cfg.udp {
+                    continue;
+                }
+                let outbound = cfg.routing.select(&target, Protocol::Udp).clone();
+                match outbound {
+                    Outbound::Block => {
+                        trace(&format!(
+                            "client: route UDP {} -> block, dropping datagram",
+                            target.connect_string()
+                        ));
+                    }
+                    Outbound::Proxy => {
+                        if !cfg.test_allow_non_global && target_ip_is_non_global(&target) {
+                            trace("client: refusal: non-global UDP target through proxy");
+                            continue;
+                        }
+                        if is_dns {
+                            let udp = udp.clone();
+                            let cfg = cfg.clone();
+                            let auth = auth.clone();
+                            tasks.spawn(async move {
+                                let result = tokio::time::timeout(
+                                    DNS_TIMEOUT,
+                                    dns_query_via_tunnel(&cfg, &auth, &target, &payload),
+                                )
+                                .await;
+                                let response = match result {
+                                    Ok(Ok(response)) => response,
+                                    Ok(Err(e)) => {
+                                        trace(&format!(
+                                            "client: DNS over TCP to {} failed: {e:#}",
+                                            target.connect_string()
+                                        ));
+                                        match servfail(&payload) {
+                                            Some(r) => r,
+                                            None => return,
+                                        }
+                                    }
+                                    Err(_) => {
+                                        trace(&format!(
+                                            "client: DNS over TCP to {} timed out",
+                                            target.connect_string()
+                                        ));
+                                        match servfail(&payload) {
+                                            Some(r) => r,
+                                            None => return,
+                                        }
+                                    }
+                                };
+                                let mut packet = match encode_udp_datagram(&target, &response) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        trace(&format!(
+                                            "client: failed to encode UDP DNS response: {e:#}"
+                                        ));
+                                        return;
+                                    }
+                                };
+                                if packet.len() > MAX_UDP_PAYLOAD {
+                                    let Some(sf) = servfail(&payload) else {
+                                        return;
+                                    };
+                                    match encode_udp_datagram(&target, &sf) {
+                                        Ok(p) => packet = p,
+                                        Err(_) => return,
+                                    }
+                                }
+                                if let Err(e) = udp.send_to(&packet, src).await {
+                                    trace(&format!(
+                                        "client: failed to send UDP DNS response to {src}: {e}"
+                                    ));
+                                }
+                            });
+                        } else if let Some(tx) = proxy_out.as_ref() {
+                            match tx.try_send((target, payload)) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    trace("client: UDP tunnel queue full, dropping datagram");
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    trace("client: UDP tunnel unavailable");
+                                    proxy_out = None;
+                                    if let Some(h) = proxy_task.take() {
+                                        h.abort();
+                                    }
                                 }
                             }
-                            Err(_) => {
-                                trace(&format!(
-                                    "client: DNS over TCP to {} timed out",
-                                    target.connect_string()
-                                ));
-                                match servfail(&payload) {
-                                    Some(r) => r,
-                                    None => return,
+                        } else {
+                            trace("client: UDP tunnel unavailable, dropping datagram");
+                        }
+                    }
+                    Outbound::Direct => {
+                        if let Some(tx) = direct_out.as_ref() {
+                            match tx.try_send((target, payload)) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    trace("client: direct UDP queue full, dropping datagram");
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    trace("client: direct UDP worker unavailable");
+                                    direct_out = None;
                                 }
                             }
-                        };
-                        let mut packet = match encode_udp_datagram(&target, &response) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                trace(&format!(
-                                    "client: failed to encode UDP DNS response: {e:#}"
-                                ));
-                                return;
-                            }
-                        };
-                        if packet.len() > MAX_UDP_PAYLOAD {
-                            let Some(sf) = servfail(&payload) else {
-                                return;
-                            };
-                            match encode_udp_datagram(&target, &sf) {
-                                Ok(p) => packet = p,
-                                Err(_) => return,
-                            }
+                        } else {
+                            trace("client: direct UDP outbound unavailable, dropping datagram");
                         }
-                        if let Err(e) = udp.send_to(&packet, src).await {
-                            trace(&format!(
-                                "client: failed to send UDP DNS response to {src}: {e}"
-                            ));
+                    }
+                    Outbound::Socks5 { server } => {
+                        if !cfg.test_allow_non_global && target_ip_is_non_global(&target) {
+                            trace("client: refusal: non-global UDP target through socks5 outbound");
+                            continue;
                         }
-                    });
-                } else if udp_enabled {
-                    if let Some(tx) = udp_out.as_ref() {
-                        match tx.try_send((target, payload)) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                trace("client: UDP tunnel queue full, dropping datagram");
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {
-                                trace("client: UDP tunnel unavailable");
-                                udp_enabled = false;
-                                udp_out = None;
-                                if let Some(h) = udp_task.take() {
-                                    h.abort();
+                        if !socks5_out.contains_key(&server) {
+                            let (tx, rx) = mpsc::channel(UDP_QUEUE);
+                            let server_for_task = server.clone();
+                            let rtx = resp_tx.clone();
+                            socks5_tasks.push(tokio::spawn(run_socks5_udp(
+                                server_for_task,
+                                rx,
+                                rtx,
+                            )));
+                            socks5_out.insert(server.clone(), tx);
+                        }
+                        if let Some(tx) = socks5_out.get(&server) {
+                            match tx.try_send((target, payload)) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    trace("client: socks5 UDP queue full, dropping datagram");
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    trace(&format!(
+                                        "client: socks5 UDP outbound {server} unavailable"
+                                    ));
+                                    socks5_out.remove(&server);
                                 }
                             }
                         }
                     }
                 }
             }
-            response = async {
-                match udp_in.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            }, if udp_enabled => {
-                match response {
-                    Some((target, payload)) => {
-                        if let Some(dst) = client_udp {
-                            match encode_udp_datagram(&target, &payload) {
-                                Ok(packet) if packet.len() <= MAX_UDP_PAYLOAD => {
-                                    if let Err(e) = udp.send_to(&packet, dst).await {
-                                        trace(&format!(
-                                            "client: failed to send UDP response to {dst}: {e}"
-                                        ));
-                                    }
+            response = resp_rx.recv() => {
+                if let Some((target, payload)) = response {
+                    if let Some(dst) = client_udp {
+                        match encode_udp_datagram(&target, &payload) {
+                            Ok(packet) if packet.len() <= MAX_UDP_PAYLOAD => {
+                                if let Err(e) = udp.send_to(&packet, dst).await {
+                                    trace(&format!(
+                                        "client: failed to send UDP response to {dst}: {e}"
+                                    ));
                                 }
-                                Ok(_) => trace("client: UDP response too large for SOCKS"),
-                                Err(e) => trace(&format!(
-                                    "client: failed to encode UDP response: {e:#}"
-                                )),
                             }
-                        }
-                    }
-                    None => {
-                        trace("client: UDP tunnel closed");
-                        udp_enabled = false;
-                        udp_out = None;
-                        if let Some(h) = udp_task.take() {
-                            h.abort();
+                            Ok(_) => trace("client: UDP response too large for SOCKS"),
+                            Err(e) => trace(&format!(
+                                "client: failed to encode UDP response: {e:#}"
+                            )),
                         }
                     }
                 }
@@ -455,7 +635,13 @@ async fn handle_udp_associate(
         }
     }
 
-    if let Some(h) = udp_task.take() {
+    if let Some(h) = proxy_task.take() {
+        h.abort();
+    }
+    if let Some(h) = direct_task.take() {
+        h.abort();
+    }
+    for h in socks5_tasks {
         h.abort();
     }
     tasks.abort_all();
@@ -463,29 +649,11 @@ async fn handle_udp_associate(
     Ok(())
 }
 
-fn spawn_udp_tunnel(
-    cfg: &ClientConfig,
-    auth: &ClientAuth,
-) -> (
-    mpsc::Sender<(Target, Vec<u8>)>,
-    mpsc::Receiver<(Target, Vec<u8>)>,
-    tokio::task::JoinHandle<()>,
-) {
-    let cfg = cfg.clone();
-    let auth = auth.clone();
-    let (out_tx, out_rx) = mpsc::channel(UDP_QUEUE);
-    let (in_tx, in_rx) = mpsc::channel(UDP_QUEUE);
-    let task = tokio::spawn(async move {
-        run_udp_tunnel(cfg, auth, out_rx, in_tx).await;
-    });
-    (out_tx, in_rx, task)
-}
-
 async fn run_udp_tunnel(
     cfg: ClientConfig,
     auth: ClientAuth,
     mut out_rx: mpsc::Receiver<(Target, Vec<u8>)>,
-    in_tx: mpsc::Sender<(Target, Vec<u8>)>,
+    resp_tx: mpsc::Sender<(Target, Vec<u8>)>,
 ) {
     let mut tunnel: Option<(TlsReader, TlsWriter)> = None;
     loop {
@@ -526,7 +694,7 @@ async fn run_udp_tunnel(
                     Ok(Some(f)) if f.typ == FRAME_UDP_DATA => {
                         match parse_udp_payload(&f.payload) {
                             Ok((target, payload)) => {
-                                if in_tx.try_send((target, payload.to_vec())).is_err() {
+                                if resp_tx.try_send((target, payload.to_vec())).is_err() {
                                     trace("client: UDP response queue full, dropping datagram");
                                 }
                             }
@@ -556,6 +724,266 @@ async fn run_udp_tunnel(
     }
 }
 
+async fn run_direct_udp(
+    mut out_rx: mpsc::Receiver<(Target, Vec<u8>)>,
+    resp_tx: mpsc::Sender<(Target, Vec<u8>)>,
+) {
+    let sock4 = match UdpSocket::bind(("0.0.0.0", 0)).await {
+        Ok(s) => Some(s),
+        Err(e) => {
+            trace(&format!("client: direct UDP bind IPv4 failed: {e}"));
+            None
+        }
+    };
+    let sock6 = match UdpSocket::bind(("::", 0)).await {
+        Ok(s) => Some(s),
+        Err(e) => {
+            trace(&format!("client: direct UDP bind IPv6 failed: {e}"));
+            None
+        }
+    };
+    if sock4.is_none() && sock6.is_none() {
+        return;
+    }
+    // Only relay replies from addresses this association has sent to.
+    let mut contacted: HashSet<SocketAddr> = HashSet::new();
+    let mut buf4 = vec![0u8; MAX_UDP_PAYLOAD];
+    let mut buf6 = vec![0u8; MAX_UDP_PAYLOAD];
+    loop {
+        tokio::select! {
+            msg = out_rx.recv() => {
+                let Some((target, payload)) = msg else { return; };
+                let dst = match resolve_direct_udp(&target).await {
+                    Ok(a) => canonical_addr(a),
+                    Err(e) => {
+                        trace(&format!(
+                            "client: direct UDP resolve {} failed: {e:#}",
+                            target.connect_string()
+                        ));
+                        continue;
+                    }
+                };
+                let result = match dst {
+                    SocketAddr::V4(sa) => match sock4.as_ref() {
+                        Some(s) => s.send_to(&payload, sa).await.map(|_| ()),
+                        None => continue,
+                    },
+                    SocketAddr::V6(sa) => match sock6.as_ref() {
+                        Some(s) => s.send_to(&payload, sa).await.map(|_| ()),
+                        None => continue,
+                    },
+                };
+                if result.is_ok() {
+                    contacted.insert(dst);
+                }
+                if let Err(e) = result {
+                    trace(&format!("client: direct UDP send to {dst} failed: {e}"));
+                }
+            }
+            recv = async {
+                sock4.as_ref().expect("guarded").recv_from(&mut buf4).await
+            }, if sock4.is_some() => {
+                match recv {
+                    Ok((n, src)) => {
+                        let src = canonical_addr(src);
+                        if !contacted.contains(&src) {
+                            continue;
+                        }
+                        if resp_tx.try_send((Target::Ip(src), buf4[..n].to_vec())).is_err() {
+                            trace("client: direct UDP response queue full, dropping datagram");
+                        }
+                    }
+                    Err(e) => trace(&format!("client: direct UDP IPv4 recv error: {e}")),
+                }
+            }
+            recv = async {
+                sock6.as_ref().expect("guarded").recv_from(&mut buf6).await
+            }, if sock6.is_some() => {
+                match recv {
+                    Ok((n, src)) => {
+                        let src = canonical_addr(src);
+                        if !contacted.contains(&src) {
+                            continue;
+                        }
+                        if resp_tx.try_send((Target::Ip(src), buf6[..n].to_vec())).is_err() {
+                            trace("client: direct UDP response queue full, dropping datagram");
+                        }
+                    }
+                    Err(e) => trace(&format!("client: direct UDP IPv6 recv error: {e}")),
+                }
+            }
+        }
+    }
+}
+
+async fn resolve_direct_udp(target: &Target) -> Result<SocketAddr> {
+    match target {
+        Target::Ip(sa) => Ok(*sa),
+        Target::Domain(domain, port) => tokio::net::lookup_host((domain.as_str(), *port))
+            .await
+            .with_context(|| format!("resolve {domain}:{port}"))?
+            .next()
+            .ok_or_else(|| anyhow!("no addresses for {domain}:{port}")),
+    }
+}
+
+async fn connect_socks5_udp(server: &str) -> Result<(TcpStream, UdpSocket, SocketAddr)> {
+    let mut ctrl = TcpStream::connect(server)
+        .await
+        .with_context(|| format!("connect socks5 outbound {server}"))?;
+    let _ = ctrl.set_nodelay(true);
+    let relay = socks5_udp_associate_upstream(&mut ctrl)
+        .await
+        .with_context(|| format!("socks5 UDP ASSOCIATE via {server}"))?;
+    let bind = match relay {
+        SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    };
+    let udp = UdpSocket::bind(bind)
+        .await
+        .context("bind socks5 UDP client socket")?;
+    Ok((ctrl, udp, relay))
+}
+
+async fn send_socks5_udp(
+    udp: &UdpSocket,
+    relay: SocketAddr,
+    target: &Target,
+    payload: &[u8],
+) -> Result<()> {
+    let packet = encode_udp_datagram(target, payload)?;
+    if packet.len() > MAX_UDP_PAYLOAD {
+        bail!(
+            "UDP datagram too large for socks5 outbound: {}",
+            payload.len()
+        );
+    }
+    udp.send_to(&packet, relay)
+        .await
+        .context("send socks5 UDP datagram")?;
+    Ok(())
+}
+
+async fn run_socks5_udp(
+    server: String,
+    mut out_rx: mpsc::Receiver<(Target, Vec<u8>)>,
+    resp_tx: mpsc::Sender<(Target, Vec<u8>)>,
+) {
+    let mut ctrl: Option<TcpStream> = None;
+    let mut udp: Option<UdpSocket> = None;
+    let mut relay: Option<SocketAddr> = None;
+    let mut buf = vec![0u8; 65_535];
+    let mut ctrl_buf = [0u8; 32];
+
+    enum Event {
+        Out(Option<(Target, Vec<u8>)>),
+        Udp(std::io::Result<(usize, SocketAddr)>),
+        Ctrl(std::io::Result<usize>),
+    }
+
+    loop {
+        if ctrl.is_none() {
+            let Some((target, payload)) = out_rx.recv().await else {
+                return;
+            };
+            match connect_socks5_udp(&server).await {
+                Ok((c, u, r)) => {
+                    trace(&format!(
+                        "client: socks5 UDP outbound {server} associated, relay {r}"
+                    ));
+                    ctrl = Some(c);
+                    udp = Some(u);
+                    relay = Some(r);
+                    if let Err(e) =
+                        send_socks5_udp(udp.as_ref().unwrap(), r, &target, &payload).await
+                    {
+                        trace(&format!(
+                            "client: socks5 UDP send via {server} failed: {e:#}"
+                        ));
+                    }
+                }
+                Err(e) => {
+                    trace(&format!(
+                        "client: socks5 UDP outbound {server} failed: {e:#}"
+                    ));
+                    continue;
+                }
+            }
+        }
+
+        let relay_addr = relay.expect("relay set with ctrl");
+        let event = {
+            let ctrl_stream = ctrl.as_mut().expect("ctrl present");
+            let udp_sock = udp.as_ref().expect("udp present");
+            tokio::select! {
+                msg = out_rx.recv() => Event::Out(msg),
+                recv = udp_sock.recv_from(&mut buf) => Event::Udp(recv),
+                read = ctrl_stream.read(&mut ctrl_buf) => Event::Ctrl(read),
+            }
+        };
+        match event {
+            Event::Out(Some((target, payload))) => {
+                if let Err(e) = send_socks5_udp(
+                    udp.as_ref().expect("udp present"),
+                    relay_addr,
+                    &target,
+                    &payload,
+                )
+                .await
+                {
+                    trace(&format!(
+                        "client: socks5 UDP send via {server} failed: {e:#}"
+                    ));
+                }
+            }
+            Event::Out(None) => return,
+            Event::Udp(Ok((n, src))) => {
+                if canonical_addr(src) != relay_addr {
+                    trace(&format!(
+                        "client: socks5 UDP ignoring datagram from unexpected source {src}"
+                    ));
+                    continue;
+                }
+                match parse_udp_datagram(&buf[..n]) {
+                    Ok(d) => {
+                        if resp_tx
+                            .try_send((d.target.clone(), d.payload.to_vec()))
+                            .is_err()
+                        {
+                            trace("client: socks5 UDP response queue full, dropping datagram");
+                        }
+                    }
+                    Err(e) => trace(&format!(
+                        "client: bad socks5 UDP datagram from {server}: {e:#}"
+                    )),
+                }
+            }
+            Event::Udp(Err(e)) => {
+                trace(&format!(
+                    "client: socks5 UDP recv via {server} failed: {e}; resetting association"
+                ));
+                ctrl = None;
+                udp = None;
+                relay = None;
+            }
+            Event::Ctrl(Ok(0)) => {
+                trace(&format!("client: socks5 UDP control for {server} closed"));
+                ctrl = None;
+                udp = None;
+                relay = None;
+            }
+            Event::Ctrl(Err(e)) => {
+                trace(&format!(
+                    "client: socks5 UDP control for {server} read error: {e}"
+                ));
+                ctrl = None;
+                udp = None;
+                relay = None;
+            }
+            Event::Ctrl(Ok(_)) => {}
+        }
+    }
+}
 async fn dial_udp_tunnel(cfg: &ClientConfig, auth: &ClientAuth) -> Result<(TlsReader, TlsWriter)> {
     let (mut tr, mut tw) = dial_tunnel(cfg, auth).await?;
     write_frame(&mut tw, FRAME_UDP_ASSOCIATE, &[]).await?;
@@ -610,13 +1038,6 @@ async fn dns_query_via_tunnel(
     parse_tcp_message(&stream)
 }
 
-fn target_port(target: &Target) -> u16 {
-    match target {
-        Target::Ip(sa) => sa.port(),
-        Target::Domain(_, port) => *port,
-    }
-}
-
 fn same_ip(a: IpAddr, b: IpAddr) -> bool {
     a.to_canonical() == b.to_canonical()
 }
@@ -634,7 +1055,7 @@ pub async fn handle_server(stream: TcpStream, cfg: &ServerConfig) -> Result<()> 
     match first.typ {
         FRAME_REQUEST => {
             let req = Request::parse(&first.payload)?;
-            handle_server_tcp(tr, tw, req).await
+            handle_server_tcp(tr, tw, req, cfg.test_allow_non_global).await
         }
         FRAME_UDP_ASSOCIATE => {
             if !cfg.udp {
@@ -644,15 +1065,71 @@ pub async fn handle_server(stream: TcpStream, cfg: &ServerConfig) -> Result<()> 
                 let _ = tw.shutdown().await;
                 return Ok(());
             }
-            handle_server_udp(tr, tw).await
+            handle_server_udp(tr, tw, cfg.test_allow_non_global).await
         }
         other => bail!("expected REQUEST or UDP_ASSOCIATE frame, got {other}"),
     }
 }
 
-async fn handle_server_tcp(tr: TlsReader, mut tw: TlsWriter, req: Request) -> Result<()> {
+/// Resolve and vet a server-side destination. Domain targets are resolved in
+/// full; any non-global address rejects the request, and the connection is
+/// made to a vetted address (no check-to-connect rebinding window).
+async fn vet_server_target(
+    target: &Target,
+    allow_non_global: bool,
+) -> std::result::Result<SocketAddr, u8> {
+    match target {
+        Target::Ip(sa) => {
+            if !allow_non_global && is_non_global(sa.ip()) {
+                Err(2)
+            } else {
+                Ok(canonical_addr(*sa))
+            }
+        }
+        Target::Domain(domain, port) => {
+            let addrs: Vec<SocketAddr> =
+                match tokio::net::lookup_host((domain.as_str(), *port)).await {
+                    Ok(it) => it.collect(),
+                    Err(e) => {
+                        trace(&format!("server: resolve {domain}:{port} failed: {e}"));
+                        return Err(1);
+                    }
+                };
+            let Some(first) = addrs.first() else {
+                trace(&format!("server: no addresses for {domain}:{port}"));
+                return Err(1);
+            };
+            if !allow_non_global && addrs.iter().any(|a| is_non_global(a.ip())) {
+                trace(&format!(
+                    "server: refusing {domain}:{port}: resolves to a non-global address"
+                ));
+                return Err(2);
+            }
+            Ok(canonical_addr(*first))
+        }
+    }
+}
+
+async fn handle_server_tcp(
+    tr: TlsReader,
+    mut tw: TlsWriter,
+    req: Request,
+    allow_non_global: bool,
+) -> Result<()> {
     let dest = req.target.connect_string();
-    let target_stream = match TcpStream::connect(&dest).await {
+    let addr = match vet_server_target(&req.target, allow_non_global).await {
+        Ok(a) => a,
+        Err(code) => {
+            trace(&format!(
+                "server: refusing TCP target {dest} (status {code})"
+            ));
+            let _ = write_frame(&mut tw, FRAME_STATUS, &[code]).await;
+            let _ = tw.write_close_notify().await;
+            let _ = tw.shutdown().await;
+            return Ok(());
+        }
+    };
+    let target_stream = match TcpStream::connect(addr).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("connect target {dest} failed: {e}");
@@ -673,7 +1150,11 @@ async fn handle_server_tcp(tr: TlsReader, mut tw: TlsWriter, req: Request) -> Re
     Ok(())
 }
 
-async fn handle_server_udp(mut tr: TlsReader, mut tw: TlsWriter) -> Result<()> {
+async fn handle_server_udp(
+    mut tr: TlsReader,
+    mut tw: TlsWriter,
+    allow_non_global: bool,
+) -> Result<()> {
     let sock4 = match UdpSocket::bind(("0.0.0.0", 0)).await {
         Ok(s) => Some(s),
         Err(e) => {
@@ -712,11 +1193,11 @@ async fn handle_server_udp(mut tr: TlsReader, mut tw: TlsWriter) -> Result<()> {
                     bail!("unexpected frame type {} on UDP tunnel", f.typ);
                 }
                 let (target, datagram) = parse_udp_payload(&f.payload)?;
-                let dst = match resolve_udp_dest(&target, &mut cache).await {
+                let dst = match resolve_udp_dest(&target, &mut cache, allow_non_global).await {
                     Ok(a) => a,
                     Err(e) => {
                         trace(&format!(
-                            "server: cannot resolve UDP target {}: {e:#}",
+                            "server: refusing/failed UDP target {}: {e:#}",
                             target.connect_string()
                         ));
                         continue;
@@ -795,20 +1276,31 @@ async fn handle_server_udp(mut tr: TlsReader, mut tw: TlsWriter) -> Result<()> {
 async fn resolve_udp_dest(
     target: &Target,
     cache: &mut HashMap<(String, u16), SocketAddr>,
+    allow_non_global: bool,
 ) -> Result<SocketAddr> {
     match target {
-        Target::Ip(sa) => Ok(*sa),
+        Target::Ip(sa) => {
+            if !allow_non_global && is_non_global(sa.ip()) {
+                bail!("non-global destination refused");
+            }
+            Ok(canonical_addr(*sa))
+        }
         Target::Domain(domain, port) => {
             let key = (domain.clone(), *port);
             if let Some(sa) = cache.get(&key) {
                 return Ok(*sa);
             }
-            let resolved = tokio::net::lookup_host((domain.as_str(), *port))
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain.as_str(), *port))
                 .await
                 .with_context(|| format!("resolve {domain}:{port}"))?
-                .next()
-                .ok_or_else(|| anyhow!("no addresses for {domain}:{port}"))?;
-            let resolved = canonical_addr(resolved);
+                .collect();
+            let Some(first) = resolved.first() else {
+                bail!("no addresses for {domain}:{port}");
+            };
+            if !allow_non_global && resolved.iter().any(|a| is_non_global(a.ip())) {
+                bail!("{domain}:{port} resolves to a non-global address");
+            }
+            let resolved = canonical_addr(*first);
             if cache.len() >= 256 {
                 cache.clear();
             }
@@ -816,10 +1308,6 @@ async fn resolve_udp_dest(
             Ok(resolved)
         }
     }
-}
-
-fn canonical_addr(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
 async fn server_client_to_target(mut tr: TlsReader, mut target_w: OwnedWriteHalf) -> Result<()> {
