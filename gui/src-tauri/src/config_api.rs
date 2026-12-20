@@ -347,6 +347,12 @@ pub fn to_toml(cfg: &AppConfig, listen: &str) -> Result<String, String> {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .collect();
+        if domains.is_empty() && ips.is_empty() && ports.is_empty() {
+            return Err(format!(
+                "Rule {}: add at least one site, address, or port.",
+                index + 1
+            ));
+        }
         routes.push(RouteFile {
             outbound,
             protocol,
@@ -840,6 +846,16 @@ mod tests {
                     routes: vec![RouteDto {
                         outbound: "direct".to_string(),
                         domains: vec!["http://x".to_string()],
+                        ..RouteDto::default()
+                    }],
+                    ..basic.clone()
+                },
+            ),
+            (
+                "rule without selectors",
+                AppConfig {
+                    routes: vec![RouteDto {
+                        outbound: "direct".to_string(),
                         ..RouteDto::default()
                     }],
                     ..basic.clone()

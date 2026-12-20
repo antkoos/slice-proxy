@@ -49,6 +49,8 @@ bun run tauri dev
   inline SOCKS5 outbound creation/editing inside the outbound selector, and
   "Import from…" to copy another server's default outbound and rules (merging
   referenced SOCKS5 outbounds; inline confirm before replacing existing rules).
+  Every rule must match at least one site, address, or port; an empty rule is
+  rejected instead of becoming a catch-all.
   Also theme accent/background colors, global listen address, and the ping
   query domain.
 
