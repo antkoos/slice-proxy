@@ -844,11 +844,16 @@ async fn run_direct_udp(
 async fn resolve_direct_udp(target: &Target) -> Result<SocketAddr> {
     match target {
         Target::Ip(sa) => Ok(*sa),
-        Target::Domain(domain, port) => tokio::net::lookup_host((domain.as_str(), *port))
-            .await
-            .with_context(|| format!("resolve {domain}:{port}"))?
-            .next()
-            .ok_or_else(|| anyhow!("no addresses for {domain}:{port}")),
+        Target::Domain(domain, port) => {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain.as_str(), *port))
+                .await
+                .with_context(|| format!("resolve {domain}:{port}"))?
+                .collect();
+            prefer_ipv4(addrs)
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("no addresses for {domain}:{port}"))
+        }
     }
 }
 
@@ -1096,19 +1101,39 @@ pub async fn handle_server(stream: TcpStream, cfg: &ServerConfig) -> Result<()> 
     }
 }
 
+/// Order resolved addresses with IPv4 first and drop duplicates.
+///
+/// Hosts without outbound IPv6 fail on the first AAAA record with
+/// EADDRNOTAVAIL, so trying IPv4 first and falling back to IPv6 keeps
+/// dual-stack domains reachable on IPv4-only servers.
+fn prefer_ipv4(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        let addr = canonical_addr(addr);
+        let bucket = if addr.is_ipv4() { &mut v4 } else { &mut v6 };
+        if !bucket.contains(&addr) {
+            bucket.push(addr);
+        }
+    }
+    v4.extend(v6);
+    v4
+}
+
 /// Resolve and vet a server-side destination. Domain targets are resolved in
 /// full; any non-global address rejects the request, and the connection is
-/// made to a vetted address (no check-to-connect rebinding window).
+/// made to a vetted address (no check-to-connect rebinding window). Returns
+/// every vetted address in connection order (IPv4 preferred).
 async fn vet_server_target(
     target: &Target,
     allow_non_global: bool,
-) -> std::result::Result<SocketAddr, u8> {
+) -> std::result::Result<Vec<SocketAddr>, u8> {
     match target {
         Target::Ip(sa) => {
             if !allow_non_global && is_non_global(sa.ip()) {
                 Err(2)
             } else {
-                Ok(canonical_addr(*sa))
+                Ok(vec![canonical_addr(*sa)])
             }
         }
         Target::Domain(domain, port) => {
@@ -1120,17 +1145,17 @@ async fn vet_server_target(
                         return Err(1);
                     }
                 };
-            let Some(first) = addrs.first() else {
+            if addrs.is_empty() {
                 trace(&format!("server: no addresses for {domain}:{port}"));
                 return Err(1);
-            };
+            }
             if !allow_non_global && addrs.iter().any(|a| is_non_global(a.ip())) {
                 trace(&format!(
                     "server: refusing {domain}:{port}: resolves to a non-global address"
                 ));
                 return Err(2);
             }
-            Ok(canonical_addr(*first))
+            Ok(prefer_ipv4(addrs))
         }
     }
 }
@@ -1142,7 +1167,7 @@ async fn handle_server_tcp(
     allow_non_global: bool,
 ) -> Result<()> {
     let dest = req.target.connect_string();
-    let addr = match vet_server_target(&req.target, allow_non_global).await {
+    let addrs = match vet_server_target(&req.target, allow_non_global).await {
         Ok(a) => a,
         Err(code) => {
             trace(&format!(
@@ -1154,15 +1179,31 @@ async fn handle_server_tcp(
             return Ok(());
         }
     };
-    let target_stream = match TcpStream::connect(addr).await {
-        Ok(s) => s,
-        Err(e) => {
-            crate::slog!("connect target {dest} failed: {e}");
-            let _ = write_frame(&mut tw, FRAME_STATUS, &[1]).await;
-            let _ = tw.write_close_notify().await;
-            let _ = tw.shutdown().await;
-            return Ok(());
+    let mut target_stream = None;
+    let mut last_error = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(s) => {
+                target_stream = Some(s);
+                break;
+            }
+            Err(e) => {
+                trace(&format!(
+                    "server: connect target {dest} via {addr} failed: {e}"
+                ));
+                last_error = Some(e);
+            }
         }
+    }
+    let Some(target_stream) = target_stream else {
+        let reason = last_error
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no addresses available".to_string());
+        crate::slog!("connect target {dest} failed: {reason}");
+        let _ = write_frame(&mut tw, FRAME_STATUS, &[1]).await;
+        let _ = tw.write_close_notify().await;
+        let _ = tw.shutdown().await;
+        return Ok(());
     };
     let _ = target_stream.set_nodelay(true);
     write_frame(&mut tw, FRAME_STATUS, &[0]).await?;
@@ -1319,13 +1360,13 @@ async fn resolve_udp_dest(
                 .await
                 .with_context(|| format!("resolve {domain}:{port}"))?
                 .collect();
-            let Some(first) = resolved.first() else {
+            if resolved.is_empty() {
                 bail!("no addresses for {domain}:{port}");
-            };
+            }
             if !allow_non_global && resolved.iter().any(|a| is_non_global(a.ip())) {
                 bail!("{domain}:{port} resolves to a non-global address");
             }
-            let resolved = canonical_addr(*first);
+            let resolved = prefer_ipv4(resolved)[0];
             if cache.len() >= 256 {
                 cache.clear();
             }
@@ -1396,4 +1437,25 @@ async fn target_to_server_client(
     }
     tw.shutdown().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefer_ipv4;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn prefer_ipv4_puts_v4_first_and_dedups() {
+        let v4: SocketAddr = "192.0.2.10:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::10]:443".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:192.0.2.10]:443".parse().unwrap();
+        let got = prefer_ipv4([v6, mapped, v4, v6]);
+        assert_eq!(got, vec![v4, v6]);
+    }
+
+    #[test]
+    fn prefer_ipv4_keeps_v6_only() {
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        assert_eq!(prefer_ipv4([v6]), vec![v6]);
+    }
 }
