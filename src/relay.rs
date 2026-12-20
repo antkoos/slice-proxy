@@ -9,9 +9,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::config::{
-    decode_master, derive_identity, derive_psk, server_psk_resolver, ClientConfig, ServerConfig,
-};
+use crate::config::{derive_identity, server_psk_resolver, ClientConfig, ServerConfig};
 use crate::dns::{encode_tcp_message, parse_tcp_message, servfail};
 use crate::frame::{
     encode_udp_payload, parse_udp_payload, read_frame, write_data_frames, write_frame, Request,
@@ -40,46 +38,72 @@ struct ClientAuth {
 
 fn trace(msg: &str) {
     if std::env::var_os("SLICE_TRACE").is_some() {
-        eprintln!("[trace] {msg}");
+        crate::slog!("[trace] {msg}");
     }
 }
 
+/// Run the TLS-PSK server until Ctrl-C.
 pub async fn run_server(cfg: ServerConfig) -> Result<()> {
+    run_server_with_shutdown(cfg, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// Run the TLS-PSK server until the shutdown future resolves.
+pub async fn run_server_with_shutdown<F>(cfg: ServerConfig, shutdown: F) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
     let listener = TcpListener::bind(&cfg.listen)
         .await
         .with_context(|| format!("bind {}", cfg.listen))?;
-    eprintln!("slice server listening on {}", cfg.listen);
+    crate::slog!("slice server listening on {}", cfg.listen);
     let cfg = Arc::new(cfg);
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut shutdown => break,
             res = listener.accept() => {
                 match res {
                     Ok((stream, peer)) => {
                         let cfg = cfg.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_server(stream, &cfg).await {
-                                eprintln!("server connection {peer} ended: {e:#}");
+                                crate::slog!("server connection {peer} ended: {e:#}");
                             }
                         });
                     }
-                    Err(e) => eprintln!("accept error: {e}"),
+                    Err(e) => crate::slog!("accept error: {e}"),
                 }
             }
         }
     }
+    crate::slog!("slice server stopped");
     Ok(())
 }
 
+/// Run the SOCKS5 client until Ctrl-C.
 pub async fn run_client(cfg: ClientConfig) -> Result<()> {
+    run_client_with_shutdown(cfg, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// Run the SOCKS5 client until the shutdown future resolves.
+pub async fn run_client_with_shutdown<F>(cfg: ClientConfig, shutdown: F) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
     let listener = TcpListener::bind(&cfg.listen)
         .await
         .with_context(|| format!("bind {}", cfg.listen))?;
-    eprintln!("slice SOCKS5 listening on {}", cfg.listen);
+    crate::slog!("slice SOCKS5 listening on {}", cfg.listen);
     if cfg.routing.has_direct() {
         if let Ok(addr) = listener.local_addr() {
             if !addr.ip().is_loopback() {
-                eprintln!(
+                crate::slog!(
                     "warning: direct routes are enabled and the SOCKS5 listener {} is not loopback; clients can reach this host's LAN/localhost",
                     addr
                 );
@@ -87,24 +111,26 @@ pub async fn run_client(cfg: ClientConfig) -> Result<()> {
         }
     }
     let cfg = Arc::new(cfg);
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut shutdown => break,
             res = listener.accept() => {
                 match res {
                     Ok((stream, peer)) => {
                         let cfg = cfg.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_client(stream, &cfg).await {
-                                eprintln!("client connection {peer} ended: {e:#}");
+                                crate::slog!("client connection {peer} ended: {e:#}");
                             }
                         });
                     }
-                    Err(e) => eprintln!("accept error: {e}"),
+                    Err(e) => crate::slog!("accept error: {e}"),
                 }
             }
         }
     }
+    crate::slog!("slice client stopped");
     Ok(())
 }
 
@@ -123,10 +149,9 @@ pub async fn handle_client_with_dns_port(
 ) -> Result<()> {
     let _ = local.set_nodelay(true);
     let command = socks5_handshake(&mut local).await?;
-    let master = decode_master(&cfg.master_secret)?;
     let auth = ClientAuth {
-        identity: derive_identity(&master, &cfg.user),
-        psk: derive_psk(&master, &cfg.user),
+        identity: derive_identity(&cfg.psk, &cfg.user),
+        psk: cfg.psk,
     };
     match command {
         SocksCommand::Connect(target) => handle_connect(local, cfg, &auth, target).await,
@@ -1045,7 +1070,7 @@ fn same_ip(a: IpAddr, b: IpAddr) -> bool {
 pub async fn handle_server(stream: TcpStream, cfg: &ServerConfig) -> Result<()> {
     let _ = stream.set_nodelay(true);
     let (sr, sw) = stream.into_split();
-    let resolver = server_psk_resolver(cfg)?;
+    let resolver = server_psk_resolver(cfg);
     let (mut tr, mut tw) = server_handshake(sr, sw, resolver).await?;
     tw.set_padding(cfg.padding);
 
@@ -1132,7 +1157,7 @@ async fn handle_server_tcp(
     let target_stream = match TcpStream::connect(addr).await {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("connect target {dest} failed: {e}");
+            crate::slog!("connect target {dest} failed: {e}");
             let _ = write_frame(&mut tw, FRAME_STATUS, &[1]).await;
             let _ = tw.write_close_notify().await;
             let _ = tw.shutdown().await;

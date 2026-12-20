@@ -8,7 +8,7 @@ A Rust prototype of a SOCKS5 proxy whose outer transport is TLS 1.3 with an exte
 
 ```sh
 cargo build --release
-openssl rand -hex 32    # master secret, same on both sides
+openssl rand -hex 32    # one PSK per user; give each user only their own
 ```
 
 Server (`examples/server.toml`):
@@ -16,10 +16,16 @@ Server (`examples/server.toml`):
 ```toml
 mode = "server"
 listen = "0.0.0.0:8443"
-master_secret = "<32-byte hex>"
 padding = true
 udp = true
-users = ["alice", "bob"]
+
+[[users]]
+name = "alice"
+psk = "<alice's 32-byte hex>"
+
+[[users]]
+name = "bob"
+psk = "<bob's 32-byte hex>"
 ```
 
 Client (`examples/client.toml`):
@@ -27,7 +33,7 @@ Client (`examples/client.toml`):
 ```toml
 mode = "client"
 listen = "127.0.0.1:1080"
-master_secret = "<same 32-byte hex>"
+psk = "<alice's 32-byte hex>"
 padding = true
 udp = true
 server = "proxy.example:8443"
@@ -50,16 +56,18 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 | --- | --- | --- | --- |
 | `mode` | both | — | `"client"` or `"server"`; required unless given on the CLI |
 | `listen` | both | — | TLS-PSK listener (server) or SOCKS5 listener (client) |
-| `master_secret` | both | — | 32-byte hex secret, same on both sides |
+| `psk` | client | — | This user's own 32-byte hex PSK (matches their server `[[users]]` entry) |
 | `padding` | both | `true` | Pad encapsulated `DATA` frames to size classes |
 | `udp` | both | `true` | Relay general UDP (DNS/53 routing stays active); set `false` to disable non-53 UDP |
 | `server` | client | — | Server address |
-| `user` | client | — | User name |
+| `user` | client | — | User name; must match the server `[[users]]` entry |
 | `decoy_sni` | client | `www.cloudflare.com` | TLS SNI used for the outer handshake |
 | `default_outbound` | client | `"proxy"` | Outbound for unmatched traffic: `proxy`, `direct`, `block`, or a named outbound |
 | `[[routes]]` | client | — | Ordered first-match rules: `outbound`, optional `protocol`, `domains`, `ips`, `ports` |
 | `[[outbounds]]` | client | — | Named no-auth SOCKS5 upstreams: `name`, `type = "socks5"`, `server` |
-| `users` | server | — | Allowed user names |
+| `[[users]]` | server | — | Allowed users: `name` and that user's own `psk` (32-byte hex) |
+
+Each user has an independent pre-shared key; a client config only contains its own user's PSK. The opaque TLS PSK identity is `hex(HMAC-SHA256(psk, "slice-id:<user>"))`, so the server maps identities to the matching user PSK. To revoke a user, remove or rotate their `[[users]]` entry without touching anyone else. `master_secret` was removed; old configs fail with a migration hint.
 
 See [Routing](docs/routing.md) for rule syntax, client-side outbounds, UDP/DNS routing and local-IP guards.
 
@@ -101,7 +109,7 @@ Built and tested with Rust 1.100.
 cargo test
 ```
 
-Covers frame and request codecs, padding, config parsing and discovery, HKDF/HMAC vectors, PSK handshake interop with `openssl s_client`/`s_server`, SOCKS5 CONNECT echo and half-close, two-way splice, wrong-PSK rejection, UDP ASSOCIATE (DNS/53 and general UDP), client-side routing (`direct`, `block`, named SOCKS5 TCP/UDP, DNS/53 routing), client/server non-global guards, and a real TLS target through `curl` when `openssl` and `curl` are available.
+Covers frame and request codecs, padding, config parsing and discovery, HKDF/HMAC vectors, PSK handshake interop with `openssl s_client`/`s_server`, SOCKS5 CONNECT echo and half-close, two-way splice, wrong-PSK and cross-user rejection, UDP ASSOCIATE (DNS/53 and general UDP), client-side routing (`direct`, `block`, named SOCKS5 TCP/UDP, DNS/53 routing), client/server non-global guards, and a real TLS target through `curl` when `openssl` and `curl` are available.
 
 ## Limitations
 

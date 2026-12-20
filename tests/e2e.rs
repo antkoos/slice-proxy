@@ -5,12 +5,39 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use slice_proxy::config::{ClientConfig, ServerConfig};
+use slice_proxy::config::{ClientConfig, ServerConfig, UserKey};
 use slice_proxy::frame::Target;
 use slice_proxy::relay::{handle_client, handle_client_with_dns_port, handle_server};
 use slice_proxy::socks::{encode_udp_datagram, parse_udp_datagram};
 
 const MASTER_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+/// Test-only deterministic per-user PSK so existing call sites can keep passing
+/// a single seed; the runtime itself only ever sees independent user PSKs.
+fn user_psk(seed_hex: &str, user: &str) -> [u8; 32] {
+    let seed = decode_hex32(seed_hex);
+    slice_proxy::crypto::hmac_sha256(&seed, format!("test-user-psk:{user}").as_bytes())
+}
+
+fn decode_hex32(s: &str) -> [u8; 32] {
+    let s = s.trim();
+    assert_eq!(s.len(), 64, "test key must be 64 hex chars");
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).expect("hex digit");
+    }
+    out
+}
+
+fn server_users(seed_hex: &str, users: &[&str]) -> Vec<UserKey> {
+    users
+        .iter()
+        .map(|name| UserKey {
+            name: (*name).to_string(),
+            psk: user_psk(seed_hex, name),
+        })
+        .collect()
+}
 
 struct ChildGuard(Child);
 
@@ -37,8 +64,7 @@ async fn spawn_slice_server_opts(
     let addr = listener.local_addr().unwrap().to_string();
     let cfg = ServerConfig {
         listen: addr.clone(),
-        master_secret: master_hex.to_string(),
-        users: users.iter().map(|s| s.to_string()).collect(),
+        users: server_users(master_hex, users),
         padding: true,
         udp,
         test_allow_non_global: true,
@@ -59,13 +85,22 @@ async fn spawn_slice_client(
     user: &str,
     master_hex: &str,
 ) -> (String, tokio::task::JoinHandle<()>) {
+    let psk = user_psk(master_hex, user);
+    spawn_slice_client_psk(proxy, user, psk).await
+}
+
+async fn spawn_slice_client_psk(
+    proxy: &str,
+    user: &str,
+    psk: [u8; 32],
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let cfg = ClientConfig {
         listen: addr.clone(),
         server: proxy.to_string(),
         user: user.to_string(),
-        master_secret: master_hex.to_string(),
+        psk,
         padding: true,
         udp: true,
         routing: slice_proxy::routing::RoutingTable::build(None, &[], &[]).unwrap(),
@@ -105,7 +140,7 @@ async fn spawn_slice_client_with_dns_port_opts(
         listen: addr.clone(),
         server: proxy.to_string(),
         user: user.to_string(),
-        master_secret: master_hex.to_string(),
+        psk: user_psk(master_hex, user),
         padding: true,
         udp,
         routing: slice_proxy::routing::RoutingTable::build(None, &[], &[]).unwrap(),
@@ -280,6 +315,48 @@ async fn synthetic_tls_flow_splices_both_directions() {
         .await
         .expect("target timeout")
         .expect("target panicked");
+}
+
+#[tokio::test]
+async fn per_user_psks_are_independent() {
+    let (_echo_host, echo_port) = spawn_echo_server().await;
+    let (proxy, _sh) = spawn_slice_server(MASTER_HEX, &["alice", "bob"]).await;
+
+    // Each user works with their own PSK.
+    let (alice_socks, _ca) = spawn_slice_client(&proxy, "alice", MASTER_HEX).await;
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        socks_connect(&alice_socks, "127.0.0.1", echo_port).await
+    })
+    .await
+    .expect("alice timeout");
+    assert!(res.is_ok(), "alice should authenticate with her own PSK");
+
+    let (bob_socks, _cb) = spawn_slice_client(&proxy, "bob", MASTER_HEX).await;
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        socks_connect(&bob_socks, "127.0.0.1", echo_port).await
+    })
+    .await
+    .expect("bob timeout");
+    assert!(res.is_ok(), "bob should authenticate with his own PSK");
+
+    // Alice's PSK cannot be used under bob's name, and bob's PSK under alice's.
+    let (cross_name, _cn) =
+        spawn_slice_client_psk(&proxy, "bob", user_psk(MASTER_HEX, "alice")).await;
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        socks_connect(&cross_name, "127.0.0.1", echo_port).await
+    })
+    .await
+    .expect("cross-name timeout");
+    assert!(res.is_err(), "alice's PSK must not work as bob");
+
+    let (cross_psk, _cp) =
+        spawn_slice_client_psk(&proxy, "alice", user_psk(MASTER_HEX, "bob")).await;
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        socks_connect(&cross_psk, "127.0.0.1", echo_port).await
+    })
+    .await
+    .expect("cross-psk timeout");
+    assert!(res.is_err(), "bob's PSK must not work as alice");
 }
 
 #[tokio::test]
@@ -826,8 +903,7 @@ async fn spawn_slice_server_allow(
     let addr = listener.local_addr().unwrap().to_string();
     let cfg = ServerConfig {
         listen: addr.clone(),
-        master_secret: master_hex.to_string(),
-        users: users.iter().map(|s| s.to_string()).collect(),
+        users: server_users(master_hex, users),
         padding: true,
         udp,
         test_allow_non_global: allow_non_global,
@@ -853,7 +929,7 @@ fn test_client_cfg(
         listen: "127.0.0.1:0".to_string(),
         server: server.to_string(),
         user: "alice".to_string(),
-        master_secret: MASTER_HEX.to_string(),
+        psk: user_psk(MASTER_HEX, "alice"),
         padding: true,
         udp,
         routing,

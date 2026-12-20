@@ -42,7 +42,8 @@ pub struct Config {
     pub mode: Option<Mode>,
     /// Client: SOCKS5 listen address. Server: TLS-PSK proxy listen address.
     pub listen: String,
-    pub master_secret: String,
+    /// Client: this user's own 32-byte PSK (64 hex chars).
+    pub psk: Option<String>,
     #[serde(default = "default_true")]
     pub padding: bool,
     /// Enable SOCKS5 UDP relay (all ports except DNS/53, which stays on the
@@ -69,7 +70,15 @@ pub struct Config {
 
     // Server-mode fields.
     #[serde(default)]
-    pub users: Vec<String>,
+    pub users: Vec<UserConfig>,
+}
+
+/// One server-side user entry: a display name and that user's own 32-byte PSK.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
+    pub name: String,
+    pub psk: String,
 }
 
 /// Validated client view derived from the unified Config.
@@ -78,7 +87,7 @@ pub struct ClientConfig {
     pub listen: String,
     pub server: String,
     pub user: String,
-    pub master_secret: String,
+    pub psk: [u8; 32],
     pub padding: bool,
     pub udp: bool,
     pub routing: RoutingTable,
@@ -88,12 +97,18 @@ pub struct ClientConfig {
     pub test_allow_non_global: bool,
 }
 
+/// Validated per-user key stored by the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserKey {
+    pub name: String,
+    pub psk: [u8; 32],
+}
+
 /// Validated server view derived from the unified Config.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub listen: String,
-    pub master_secret: String,
-    pub users: Vec<String>,
+    pub users: Vec<UserKey>,
     pub padding: bool,
     pub udp: bool,
     /// Test-only escape hatch: permit non-global literal/resolved targets.
@@ -101,33 +116,24 @@ pub struct ServerConfig {
     pub test_allow_non_global: bool,
 }
 
-pub fn decode_master(hex_str: &str) -> Result<[u8; 32]> {
-    let bytes = hex::decode(hex_str.trim()).context("master_secret must be hex")?;
+pub fn decode_psk(hex_str: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(hex_str.trim()).context("psk must be hex")?;
     if bytes.len() != 32 {
-        return Err(anyhow!(
-            "master_secret must decode to 32 bytes (got {})",
-            bytes.len()
-        ));
+        return Err(anyhow!("psk must decode to 32 bytes (got {})", bytes.len()));
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
 }
 
-/// Opaque, ticket-like PSK identity for a user, derived from the master secret.
-pub fn derive_identity(master: &[u8; 32], user: &str) -> Vec<u8> {
-    let mac = hmac_sha256(master, format!("slice-id:{user}").as_bytes());
+/// Opaque, ticket-like PSK identity for a user, derived from that user's own PSK.
+pub fn derive_identity(psk: &[u8; 32], user: &str) -> Vec<u8> {
+    let mac = hmac_sha256(psk, format!("slice-id:{user}").as_bytes());
     hex::encode(mac).into_bytes()
-}
-
-/// Per-user PSK derived from the master secret.
-pub fn derive_psk(master: &[u8; 32], user: &str) -> [u8; 32] {
-    hmac_sha256(master, format!("slice-psk:{user}").as_bytes())
 }
 
 impl Config {
     pub fn client_config(&self) -> Result<ClientConfig> {
-        decode_master(&self.master_secret)?;
         if self.listen.trim().is_empty() {
             bail!("client mode requires non-empty 'listen'");
         }
@@ -141,6 +147,12 @@ impl Config {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| anyhow!("client mode requires 'user'"))?;
+        let psk = self
+            .psk
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("client mode requires 'psk' (32-byte hex)"))?;
+        let psk = decode_psk(psk)?;
         let routing = RoutingTable::build(
             self.default_outbound.as_deref(),
             &self.routes,
@@ -150,7 +162,7 @@ impl Config {
             listen: self.listen.clone(),
             server,
             user,
-            master_secret: self.master_secret.clone(),
+            psk,
             padding: self.padding,
             udp: self.udp,
             routing,
@@ -160,15 +172,27 @@ impl Config {
     }
 
     pub fn server_config(&self) -> Result<ServerConfig> {
-        decode_master(&self.master_secret)?;
         if self.listen.trim().is_empty() {
             bail!("server mode requires non-empty 'listen'");
         }
         if self.users.is_empty() {
-            bail!("server mode requires a non-empty 'users' list");
+            bail!("server mode requires at least one [[users]] entry");
         }
-        if self.users.iter().any(|u| u.trim().is_empty()) {
-            bail!("'users' must not contain empty names");
+        let mut names = std::collections::HashSet::new();
+        let mut users = Vec::with_capacity(self.users.len());
+        for entry in &self.users {
+            let name = entry.name.trim();
+            if name.is_empty() {
+                bail!("'users' entries must have a non-empty name");
+            }
+            if !names.insert(name.to_string()) {
+                bail!("duplicate user name {name:?}");
+            }
+            let psk = decode_psk(&entry.psk).with_context(|| format!("user {name:?}"))?;
+            users.push(UserKey {
+                name: name.to_string(),
+                psk,
+            });
         }
         if self.default_outbound.is_some() || !self.outbounds.is_empty() || !self.routes.is_empty()
         {
@@ -176,8 +200,7 @@ impl Config {
         }
         Ok(ServerConfig {
             listen: self.listen.clone(),
-            master_secret: self.master_secret.clone(),
-            users: self.users.clone(),
+            users,
             padding: self.padding,
             udp: self.udp,
             test_allow_non_global: false,
@@ -190,7 +213,7 @@ pub fn resolve_mode(cli_mode: Option<Mode>, cfg: &Config) -> Result<Mode> {
     match (cli_mode, cfg.mode) {
         (Some(m), Some(cfg_m)) => {
             if m != cfg_m {
-                eprintln!(
+                crate::slog!(
                     "warning: CLI mode '{}' overrides config mode '{}'",
                     m.as_str(),
                     cfg_m.as_str()
@@ -208,9 +231,17 @@ pub fn resolve_mode(cli_mode: Option<Mode>, cfg: &Config) -> Result<Mode> {
 
 pub fn load_config(path: &Path) -> Result<Config> {
     let s = fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
-    let cfg: Config =
-        toml::from_str(&s).with_context(|| format!("parse config {}", path.display()))?;
-    decode_master(&cfg.master_secret)?;
+    let cfg: Config = toml::from_str(&s).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("master_secret") {
+            anyhow!(
+                "parse config {}: {msg} (master_secret was replaced by per-user PSKs: use [[users]] with name/psk on the server and psk on the client)",
+                path.display()
+            )
+        } else {
+            anyhow!("parse config {}: {msg}", path.display())
+        }
+    })?;
     #[cfg(unix)]
     warn_permissions(path);
     Ok(cfg)
@@ -222,8 +253,8 @@ fn warn_permissions(path: &Path) {
     if let Ok(meta) = fs::metadata(path) {
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
-            eprintln!(
-                "warning: {} has permissions {:04o} and contains master_secret; consider chmod 600",
+            crate::slog!(
+                "warning: {} has permissions {:04o} and contains PSK secrets; consider chmod 600",
                 path.display(),
                 mode
             );
@@ -309,19 +340,18 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     resolve_config_path_with(explicit, &DiscoveryContext::from_env())
 }
 
-pub fn server_psk_resolver(cfg: &ServerConfig) -> Result<PskResolver> {
-    let master = decode_master(&cfg.master_secret)?;
+pub fn server_psk_resolver(cfg: &ServerConfig) -> PskResolver {
     let table: Vec<(Vec<u8>, [u8; 32])> = cfg
         .users
         .iter()
-        .map(|u| (derive_identity(&master, u), derive_psk(&master, u)))
+        .map(|u| (derive_identity(&u.psk, &u.name), u.psk))
         .collect();
-    Ok(Arc::new(move |id: &[u8]| {
+    Arc::new(move |id: &[u8]| {
         table
             .iter()
             .find(|(ident, _)| ident.as_slice() == id)
             .map(|(_, psk)| *psk)
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -330,6 +360,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const MASTER: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const BOB_PSK: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
     fn tmp_dir(tag: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
@@ -351,13 +382,20 @@ mod tests {
             r#"
 mode = "client"
 listen = "127.0.0.1:1080"
-master_secret = "{MASTER}"
+psk = "{MASTER}"
 padding = false
 udp = false
 server = "proxy.example:8443"
 user = "alice"
 decoy_sni = "decoy.example"
-users = ["alice", "bob"]
+
+[[users]]
+name = "alice"
+psk = "{MASTER}"
+
+[[users]]
+name = "bob"
+psk = "{BOB_PSK}"
 "#
         );
         let cfg: Config = toml::from_str(&both).unwrap();
@@ -366,20 +404,35 @@ users = ["alice", "bob"]
         assert_eq!(cc.listen, "127.0.0.1:1080");
         assert_eq!(cc.server, "proxy.example:8443");
         assert_eq!(cc.user, "alice");
+        assert_eq!(cc.psk, decode_psk(MASTER).unwrap());
         assert!(!cc.padding);
         assert!(!cc.udp);
         assert_eq!(cc.decoy_sni, "decoy.example");
         let sc = cfg.server_config().unwrap();
         assert_eq!(sc.listen, "127.0.0.1:1080");
-        assert_eq!(sc.users, vec!["alice".to_string(), "bob".to_string()]);
+        assert_eq!(
+            sc.users,
+            vec![
+                UserKey {
+                    name: "alice".to_string(),
+                    psk: decode_psk(MASTER).unwrap(),
+                },
+                UserKey {
+                    name: "bob".to_string(),
+                    psk: decode_psk(BOB_PSK).unwrap(),
+                },
+            ]
+        );
         assert!(!sc.udp);
 
         let server_only = format!(
             r#"
 mode = "server"
 listen = "0.0.0.0:8443"
-master_secret = "{MASTER}"
-users = ["alice"]
+
+[[users]]
+name = "alice"
+psk = "{MASTER}"
 "#
         );
         let cfg: Config = toml::from_str(&server_only).unwrap();
@@ -393,7 +446,7 @@ users = ["alice"]
         let minimal = format!(
             r#"
 listen = "127.0.0.1:1080"
-master_secret = "{MASTER}"
+psk = "{MASTER}"
 server = "proxy.example:8443"
 user = "alice"
 "#
@@ -412,28 +465,151 @@ user = "alice"
         let missing_server = format!(
             r#"
 listen = "127.0.0.1:1080"
-master_secret = "{MASTER}"
+psk = "{MASTER}"
 user = "alice"
 "#
         );
         let cfg: Config = toml::from_str(&missing_server).unwrap();
         assert!(cfg.client_config().is_err());
 
-        let no_users = format!(
-            r#"
+        let missing_psk = r#"
+listen = "127.0.0.1:1080"
+server = "proxy.example:8443"
+user = "alice"
+"#;
+        let cfg: Config = toml::from_str(missing_psk).unwrap();
+        assert!(cfg.client_config().is_err());
+
+        let short_psk = r#"
+listen = "127.0.0.1:1080"
+psk = "00"
+server = "proxy.example:8443"
+user = "alice"
+"#;
+        let cfg: Config = toml::from_str(short_psk).unwrap();
+        assert!(cfg.client_config().is_err());
+
+        let no_users = r#"
 listen = "0.0.0.0:8443"
-master_secret = "{MASTER}"
-"#
-        );
-        let cfg: Config = toml::from_str(&no_users).unwrap();
+"#;
+        let cfg: Config = toml::from_str(no_users).unwrap();
         assert!(cfg.server_config().is_err());
 
         let unknown = r#"
 listen = "127.0.0.1:1080"
-master_secret = "00"
+psk = "00"
 typ = "x"
 "#;
         assert!(toml::from_str::<Config>(unknown).is_err());
+    }
+
+    #[test]
+    fn per_user_psk_validation_and_identity_mapping() {
+        let bad_server = [
+            (
+                "empty name",
+                format!(
+                    r#"
+listen = "0.0.0.0:8443"
+[[users]]
+name = "  "
+psk = "{MASTER}"
+"#
+                ),
+            ),
+            (
+                "duplicate name",
+                format!(
+                    r#"
+listen = "0.0.0.0:8443"
+[[users]]
+name = "alice"
+psk = "{MASTER}"
+[[users]]
+name = "alice"
+psk = "{BOB_PSK}"
+"#
+                ),
+            ),
+            (
+                "bad psk",
+                r#"
+listen = "0.0.0.0:8443"
+[[users]]
+name = "alice"
+psk = "zz"
+"#
+                .to_string(),
+            ),
+            (
+                "short psk",
+                r#"
+listen = "0.0.0.0:8443"
+[[users]]
+name = "alice"
+psk = "00"
+"#
+                .to_string(),
+            ),
+        ];
+        for (label, text) in bad_server {
+            let cfg: Config = toml::from_str(&text).unwrap();
+            assert!(cfg.server_config().is_err(), "{label}");
+        }
+
+        let text = format!(
+            r#"
+listen = "0.0.0.0:8443"
+[[users]]
+name = "alice"
+psk = "{MASTER}"
+[[users]]
+name = "bob"
+psk = "{BOB_PSK}"
+"#
+        );
+        let cfg: Config = toml::from_str(&text).unwrap();
+        let sc = cfg.server_config().unwrap();
+        let resolver = server_psk_resolver(&sc);
+        let alice_psk = decode_psk(MASTER).unwrap();
+        let bob_psk = decode_psk(BOB_PSK).unwrap();
+        assert_eq!(
+            resolver(&derive_identity(&alice_psk, "alice")),
+            Some(alice_psk)
+        );
+        assert_eq!(resolver(&derive_identity(&bob_psk, "bob")), Some(bob_psk));
+        // One user's PSK does not authenticate another name, and unknown
+        // identities get nothing.
+        assert_eq!(resolver(&derive_identity(&alice_psk, "bob")), None);
+        assert_eq!(resolver(b"nope"), None);
+    }
+
+    #[test]
+    fn legacy_master_secret_is_rejected_with_a_hint() {
+        let root = tmp_dir("legacy");
+        let path = root.join("config.toml");
+        fs::write(
+            &path,
+            format!(
+                r#"
+mode = "server"
+listen = "0.0.0.0:8443"
+master_secret = "{MASTER}"
+users = ["alice"]
+"#
+            ),
+        )
+        .unwrap();
+        let err = load_config(&path).unwrap_err().to_string();
+        assert!(err.contains("master_secret"), "{err}");
+        assert!(err.contains("per-user PSKs"), "{err}");
+
+        assert!(
+            toml::from_str::<Config>(&format!("master_secret = \"{MASTER}\"\nlisten = \"x\""))
+                .is_err()
+        );
+        assert!(toml::from_str::<Config>("users = [\"alice\"]\nlisten = \"x\"").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -509,7 +685,7 @@ typ = "x"
             r#"
 mode = "client"
 listen = "127.0.0.1:1080"
-master_secret = "{MASTER}"
+psk = "{MASTER}"
 server = "proxy.example:8443"
 user = "alice"
 default_outbound = "up"
@@ -568,9 +744,11 @@ ports = [53]
             r#"
 mode = "server"
 listen = "0.0.0.0:8443"
-master_secret = "{MASTER}"
-users = ["alice"]
 default_outbound = "direct"
+
+[[users]]
+name = "alice"
+psk = "{MASTER}"
 "#
         );
         let cfg: Config = toml::from_str(&server).unwrap();
@@ -581,7 +759,7 @@ default_outbound = "direct"
             format!(
                 r#"
 listen = "127.0.0.1:1080"
-master_secret = "{MASTER}"
+psk = "{MASTER}"
 server = "p:1"
 user = "alice"
 default_outbound = "missing"
@@ -590,7 +768,7 @@ default_outbound = "missing"
             format!(
                 r#"
 listen = "127.0.0.1:1080"
-master_secret = "{MASTER}"
+psk = "{MASTER}"
 server = "p:1"
 user = "alice"
 
@@ -603,7 +781,7 @@ server = "127.0.0.1:1080"
             format!(
                 r#"
 listen = "127.0.0.1:1080"
-master_secret = "{MASTER}"
+psk = "{MASTER}"
 server = "p:1"
 user = "alice"
 
