@@ -107,8 +107,9 @@ mod android {
 
     fn tunnel_config(host: &str, port: u16) -> String {
         // Keep tunnel addresses in sync with SliceVpnService.buildTunnel().
+        // IPv4-only for the same reason as the Kotlin builder.
         format!(
-            "tunnel:\n  name: tun0\n  mtu: 1500\n  multi-queue: false\n  ipv4: 198.18.0.1\n  ipv6: 'fc00::1'\n  icmp: 'off'\nsocks5:\n  port: {port}\n  address: '{host}'\n  udp: 'udp'\nmisc:\n  log-level: warn\n"
+            "tunnel:\n  name: tun0\n  mtu: 1500\n  multi-queue: false\n  ipv4: 198.18.0.1\n  icmp: 'off'\nsocks5:\n  port: {port}\n  address: '{host}'\n  udp: 'udp'\nmisc:\n  log-level: warn\n"
         )
     }
 

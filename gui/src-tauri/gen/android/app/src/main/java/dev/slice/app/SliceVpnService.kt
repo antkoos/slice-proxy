@@ -40,8 +40,10 @@ class SliceVpnService : VpnService() {
     const val EXTRA_PORT = "port"
 
     // Must stay in sync with vpn.rs::tunnel_config() and the VpnService.Builder below.
+    // The VPN is IPv4-only: slice's upstream egress is IPv4 in practice, and
+    // advertising IPv6 here makes apps resolve/connect to IPv6 literals that the
+    // SOCKS tunnel cannot carry, instead of using IPv4 via the tunnel.
     private const val VPN_ADDRESS_V4 = "198.18.0.1"
-    private const val VPN_ADDRESS_V6 = "fc00::1"
     private const val MTU = 1500
 
     @Volatile var state: State = State.STOPPED
@@ -217,13 +219,6 @@ class SliceVpnService : VpnService() {
       .addRoute("0.0.0.0", 0)
       .addDnsServer("1.1.1.1")
       .addDnsServer("8.8.8.8")
-
-    try {
-      builder.addAddress(VPN_ADDRESS_V6, 128)
-      builder.addRoute("::", 0)
-    } catch (t: Throwable) {
-      Log.w(TAG, "IPv6 not enabled on VPN interface: ${t.message}")
-    }
 
     // Let the app's own sockets (slice client -> server, tun2socks -> local
     // SOCKS) bypass the TUN so they can never loop back into the tunnel.
