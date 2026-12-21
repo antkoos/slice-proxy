@@ -106,10 +106,13 @@ mod android {
     }
 
     fn tunnel_config(host: &str, port: u16) -> String {
-        // Keep tunnel addresses in sync with SliceVpnService.buildTunnel().
+        // Keep tunnel/mapdns addresses in sync with SliceVpnService.buildTunnel().
         // IPv4-only for the same reason as the Kotlin builder.
+        // mapdns makes hev answer A queries with fake IPs from 100.64.0.0/10 and
+        // translate connections back to hostnames before SOCKS5, so slice's
+        // domain routing rules work on Android instead of seeing IP literals.
         format!(
-            "tunnel:\n  name: tun0\n  mtu: 1500\n  multi-queue: false\n  ipv4: 198.18.0.1\n  icmp: 'off'\nsocks5:\n  port: {port}\n  address: '{host}'\n  udp: 'udp'\nmisc:\n  log-level: warn\n"
+            "tunnel:\n  name: tun0\n  mtu: 1500\n  multi-queue: false\n  ipv4: 198.18.0.1\n  icmp: 'off'\nsocks5:\n  port: {port}\n  address: '{host}'\n  udp: 'udp'\nmapdns:\n  address: 198.18.0.2\n  port: 53\n  network: 100.64.0.0\n  netmask: 255.192.0.0\n  cache-size: 65536\nmisc:\n  log-level: warn\n"
         )
     }
 

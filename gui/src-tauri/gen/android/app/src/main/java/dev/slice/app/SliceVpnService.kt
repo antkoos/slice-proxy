@@ -44,6 +44,10 @@ class SliceVpnService : VpnService() {
     // advertising IPv6 here makes apps resolve/connect to IPv6 literals that the
     // SOCKS tunnel cannot carry, instead of using IPv4 via the tunnel.
     private const val VPN_ADDRESS_V4 = "198.18.0.1"
+    // Keep in sync with vpn.rs::tunnel_config() mapdns.address. hev intercepts
+    // DNS sent here and answers with fake IPs (100.64.0.0/10) that it later
+    // translates back into hostnames for slice, preserving domain routing rules.
+    private const val MAPDNS_ADDRESS_V4 = "198.18.0.2"
     private const val MTU = 1500
 
     @Volatile var state: State = State.STOPPED
@@ -217,8 +221,9 @@ class SliceVpnService : VpnService() {
       .setMtu(MTU)
       .addAddress(VPN_ADDRESS_V4, 32)
       .addRoute("0.0.0.0", 0)
-      .addDnsServer("1.1.1.1")
-      .addDnsServer("8.8.8.8")
+      // Mapped DNS: hev answers locally with fake IPs so slice receives
+      // hostnames; real resolvers would make connections IP-literal only.
+      .addDnsServer(MAPDNS_ADDRESS_V4)
 
     // Let the app's own sockets (slice client -> server, tun2socks -> local
     // SOCKS) bypass the TUN so they can never loop back into the tunnel.
